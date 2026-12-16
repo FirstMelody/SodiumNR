@@ -1314,6 +1314,7 @@ inline bool RunBridge(ID3D11DeviceContext* context,
       : present != nullptr ? stages::Point::Present : stages::Point::Upscaled);
   if (stages::Count() == 0) return false;
   bool named = false;
+  bool sampled = false;
   bool delivered = false;
   const auto name = [&named](NrDeclineReason reason) {
     CountNrDecline(reason);
@@ -1480,6 +1481,8 @@ inline bool RunBridge(ID3D11DeviceContext* context,
       return;
     }
     submission::OnCommandListReset(slot.list);
+    const auto& successes = pre ? successful_pre_sr_evaluations : successful_evaluations;
+    const auto baseline = successes.load();
     bool touched = false;
     // Before upscaling: the pipeline left NR's result in the game's Color
     // (only on a true return; a decline leaves the game's image alone).
@@ -1655,7 +1658,14 @@ inline bool RunBridge(ID3D11DeviceContext* context,
       redirect->Point(parameters, NVSDK_NGX_Parameter_Color, set->color11);
       delivered = true;
     }
+    // A warm-up copy may be delivered without a model evaluation.
+    if (present == nullptr && delivered && successes.load() != baseline) {
+      sodium::result(true, last_input_width.load(), last_input_height.load(),
+                     last_output_width.load(), last_output_height.load());
+      sampled = true;
+    }
   });
+  if (present == nullptr && !sampled) sodium::result(false,0,0,0,0);
   if (!named) CountNrDecline(NrDeclineReason::kBridgeDown);
   return delivered;
 }
@@ -1692,6 +1702,34 @@ inline NVSDK_NGX_Result Ngx11Evaluate(int slot, const char* entry,
     const BridgeDeviceLock device_lock(context);
     return real();
   };
+  // Hold runtime before the control gate, matching timestamp publication.
+  // Skip one NR pass if the previous generation is still on the GPU.
+  const auto enter = [&]() -> sodium::Frame {
+    RuntimeLock lock(runtime_mutex);
+    bool ready = true;
+    if (sodium::pending.load()) {
+      if (bridge_device_live.load() && bridge.fence_done12) {
+        const auto done = bridge.fence_done12->GetCompletedValue();
+        ready = done != UINT64_MAX && done >= bridge_submitted_value.load();
+      }
+    } else {
+      ready = false; // A racing request waits for the next checked boundary.
+    }
+    return sodium::Frame(presents_observed.load(), [ready](sodium::Config c) {
+      if (!ready && c.enabled) return false;
+      nr_resolution_commit_now = true;
+      stages::configuration.store(c.before ? 1u : 8u);
+      hook_point = c.before ? kHookRender : kHookUpscaled;
+      nr_follow_input_res = c.follow != 0;
+      nr_resolution_scale = c.scale;
+      enabled = c.enabled != 0;
+      ++configuration_generation;
+      RequestHistoryReset(HistoryResetSource::kRecreate);
+      return true;
+    });
+  };
+  const auto frame = enter();
+  if (frame.bypass) return call_real();
   const stages::Scope frame_scope(stages::Point::Upscaled);
   const EvaluateChainScope chain_scope;
   const screenshot::EvaluationScope capture_scope;

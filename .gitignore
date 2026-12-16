@@ -1,0 +1,5 @@
+.build/
+.deps.log
+out/
+tests/bin/
+tests/obj/

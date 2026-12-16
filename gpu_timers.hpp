@@ -96,6 +96,7 @@ inline void SafeLog(reshade::log::level level, const std::string& message) {
 }
 
 struct Segment {
+  uint64_t sodium_epoch = 0;
   uint32_t base = 0;   // first heap slot (== index * kSlotsPerEval)
   uint32_t count = 0;  // highest slot written + 1 (the resolve range)
   uint64_t written = 0;  // bit per slot written (kSlotsPerEval == 64)
@@ -278,6 +279,7 @@ inline bool Publish(const Segment& s, bool log) {
   std::memcpy(next.path, s.path, sizeof(next.path));
   next.valid = true;
   stats = next;
+  sodium::timing(s.sodium_epoch, next.eval_us, next.total_us);
 
   const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                              std::chrono::steady_clock::now().time_since_epoch())
@@ -345,6 +347,7 @@ inline bool Begin(
   s.tick = internal::poll_ticks.load(std::memory_order_relaxed);
   std::strncpy(s.path, path, sizeof(s.path) - 1);
   s.path[sizeof(s.path) - 1] = '\0';
+  s.sodium_epoch = sodium::epoch.load();
   s.width = width;
   s.height = height;
   internal::current.active = true;

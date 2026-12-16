@@ -1,3 +1,5 @@
+**SodiumNR DX11** - [Build, control API and validation (Chinese)](SODIUM.md)
+
 # RenoDX DLSS Neural Rendering add-on
 
 Source for the generic RenoDX/ReShade add-on that runs NVIDIA DLSS Neural Rendering

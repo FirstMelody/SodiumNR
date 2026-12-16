@@ -37,6 +37,13 @@ extern "C" __declspec(dllexport) constexpr const char* DESCRIPTION =
     "Generic experimental DLSS Neural Rendering post-pass for DX12 games using NGX or Streamline DLSS";
 #endif
 
+extern "C" __declspec(dllexport) const sodium::Api* SodiumNR_GetApi(unsigned version) {
+  return version==1 ? &sodium::api : nullptr;
+}
+extern "C" __declspec(dllexport) const sodium::Legacy* RenoDX_NR_GetControlApi(int version) {
+  return version==1 ? &sodium::legacy : nullptr;
+}
+
 BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
   if (reason == DLL_PROCESS_ATTACH) {
     // Before register_addon: the last-gasp reporter covers even a death in
@@ -52,6 +59,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
     }
   }
 
+  if (reason == DLL_PROCESS_DETACH) sodium::stop();
   renodx::addons::dlss5::Use(reason, module, reserved);
 
   if (reason == DLL_PROCESS_DETACH) {

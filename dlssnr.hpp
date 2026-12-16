@@ -68,6 +68,7 @@
 #include "../../utils/float16.hpp"
 #include "../../utils/path.hpp"
 #include "../../utils/vtable.hpp"
+#include "sodium_compat.hpp"
 #include "arg_plausibility.hpp"
 #include "bridge_params.hpp"
 #include "cmd_slots.hpp"
@@ -91,6 +92,7 @@
 #include "submission_tracker.hpp"
 #include "screenshot.hpp"
 #include "edit_trace.hpp"
+#include "sodium.hpp"
 #include "gpu_timers.hpp"
 #include "look_stage.hpp"
 #include "norm_trace.hpp"
@@ -16170,8 +16172,7 @@ inline void OnInitDevice(reshade::api::device* device) {
   debug::Mark("init_device:begin");
   lastgasp::MarkOnce("device:first-seen");
   if (device != nullptr && device->get_api() == reshade::api::device_api::vulkan) {
-    vulkan_device_seen.store(true, std::memory_order_relaxed);
-    vk::OnInitDevice(device);
+    return; // SodiumNR ships only DirectX shaders.
   }
   InstallHooks();
   const bool d3d12_device =
@@ -22916,6 +22917,10 @@ inline void LoadConfiguration() {
   detail_stability = SanitizeEnumKey(
       saved_detail_stability, defaults::kDetailStability, 0u, 2u, "NRDetailStability");
   enabled = saved_enabled;
+  if (dx11_source.load() == kDx11SourceNative) {
+    sodium::start({unsigned(saved_enabled), unsigned(saved_plan.Count(stages::Point::Render)!=0),
+                   unsigned(nr_follow_input_res.load()), nr_resolution_scale.load()});
+  }
   present_guides = SanitizeEnumKey(
       saved_present_guides, defaults::kPresentGuides, 0u, 2u, "NRPresentGuides");
   present_encoding = SanitizeEnumKey(

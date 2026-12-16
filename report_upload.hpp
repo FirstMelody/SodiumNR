@@ -55,7 +55,7 @@
 #pragma comment(lib, "winhttp.lib")
 // Loaded on the first upload, not into every game at start.
 #pragma comment(lib, "delayimp.lib")
-#pragma comment(linker, "/DELAYLOAD:winhttp.dll")
+// Delay-load switch supplied by build.cmd (MSVC linker).
 
 namespace renodx::addons::dlss5::report {
 

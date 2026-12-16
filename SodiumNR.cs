@@ -32,10 +32,10 @@ internal static unsafe class SodiumNR
     private static extern bool GetModuleHandleExW(uint flags, string name, out nint module);
 
     // Pass the provider selected by the host. Never load another copy from disk.
-    internal static bool TryAccess(nint expected, Config? request, out Status status)
+    internal static bool TryAccess(nint expected, Config? request, out Status status, string name="renodx-dlss5.addon64")
     {
         status=default;
-        if (expected==0 || !GetModuleHandleExW(0,"renodx-dlss5.addon64",out var module)) return false;
+        if (expected==0 || !GetModuleHandleExW(0,name,out var module)) return false;
         try {
             if (module!=expected || !NativeLibrary.TryGetExport(module,"SodiumNR_GetApi",out var query)) return false;
             var api=((delegate* unmanaged[Cdecl]<uint,Api*>)query)(1);

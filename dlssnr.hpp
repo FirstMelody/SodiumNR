@@ -637,8 +637,11 @@ constexpr uint32_t kDescriptorLookUav = kDescriptorMotionRing + kMotionRingSize;
 // once, like the motion ring.
 constexpr uint32_t kExposureRingSize = 4;
 constexpr uint32_t kDescriptorExposureRing = kDescriptorLookUav + look::kUavCount;
-constexpr uint32_t kDescriptorHeapSize =
+constexpr uint32_t kDirectFinalUav =
     kDescriptorExposureRing + kExposureRingSize * kCodecSrvSetStride;
+constexpr uint32_t kDescriptorHeapSize = kDirectFinalUav + 2;
+inline bool direct_final_write = false;
+inline bool correct_present_black = true;
 
 // FinalResources::look_surfaces bits: what a workset allocated for the look.
 constexpr uint32_t kLookSurfaceOutput = 1u;     // look_output, the look set
@@ -667,6 +670,7 @@ inline DescriptorHandle DescriptorHeapSlot(
 }
 
 struct FinalResources {
+  ID3D12Resource* direct_target = nullptr;
   ID3D12Resource* original = nullptr;
   ID3D12Resource* proxy = nullptr;
   ID3D12Resource* nr_output = nullptr;
@@ -3995,6 +3999,7 @@ inline bool LoadDirectApi() {
 
 inline void ReleaseFinalResources(FinalResources& resources) {
   ReleaseCom(resources.descriptors);
+  ReleaseCom(resources.direct_target);
   ReleaseCom(resources.block_mean);
   ReleaseCom(resources.decoded_alt);
   ReleaseCom(resources.decoded);
@@ -5840,6 +5845,7 @@ inline FinalResources* EnsureWorkset(
         }
         ReleaseCom(recycled.pre_sr_source);
       }
+      ReleaseCom(recycled.direct_target);
       ++worksets_recycled;
       MarkWorksetUsed(&recycled);
       if (!logged_workset_recycle) {
@@ -9966,7 +9972,7 @@ inline bool ProcessInline(
     }
     command_list->Dispatch((width + 15) / 16, (height + 15) / 16, 1);
     UavBarrier(command_list, write_surface);
-    RunBlackLevelRestore(
+    if (!present || correct_present_black) RunBlackLevelRestore(
         command_list,
         res,
         srv_table_start,
@@ -10074,6 +10080,28 @@ inline bool ProcessInline(
         command_list->Dispatch((width + 31) / 32, (height + 31) / 32, 1);
         UavBarrier(command_list, res.block_mean);
       }
+      // An immutable descriptor pair per workset. Never rewrite a GPU-visible
+      // descriptor while the previous target could still be in flight.
+      const bool direct = direct_final_write && !capture_this_eval &&
+          output_rest == D3D12_RESOURCE_STATE_UNORDERED_ACCESS &&
+          (output_desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) &&
+          output_desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT &&
+          output_desc.DepthOrArraySize == 1 && !output_rect.x && !output_rect.y &&
+          output_desc.Width == width && output_desc.Height == height &&
+          (!res.direct_target || res.direct_target == output);
+      if (direct && !res.direct_target) {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC view{};
+        view.Format = output_desc.Format;
+        view.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        const auto heap = res.descriptors->GetCPUDescriptorHandleForHeapStart();
+        device->CreateUnorderedAccessView(output, nullptr, &view,
+            DescriptorHeapSlot(heap, kDirectFinalUav, res.descriptor_size));
+        view.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        device->CreateUnorderedAccessView(res.block_mean, nullptr, &view,
+            DescriptorHeapSlot(heap, kDirectFinalUav+1, res.descriptor_size));
+        output->AddRef();
+        res.direct_target = output;
+      }
       // `decoded` is `original` here (HDR): the linearize above read it for
       // the last time this frame.
       Transition(
@@ -10087,7 +10115,7 @@ inline bool ProcessInline(
           frame.feed != FeedSource::kV1 ? codec_pipeline.commit_exposure
                                         : codec_pipeline.commit,
           commit_set,
-          kDescriptorDecodedUav,
+          direct ? kDirectFinalUav : kDescriptorDecodedUav,
           width,
           height,
           width,
@@ -10106,7 +10134,7 @@ inline bool ProcessInline(
           v6_dark_gate,
           0.f);
       command_list->Dispatch((width + 15) / 16, (height + 15) / 16, 1);
-      UavBarrier(command_list, res.decoded);
+      UavBarrier(command_list, direct ? output : res.decoded);
       if (timers_active) {
         gpu_timers::Mark(command_list, gpu_timers::kSlotCommitEnd);
       }
@@ -10117,35 +10145,37 @@ inline bool ProcessInline(
             {present_generation, SteadyNowNs(), res.id, frame_snap,
              static_cast<uint32_t>(frame.feed)});
       }
-      Transition(
-          command_list, res.decoded,
-          D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-          D3D12_RESOURCE_STATE_COPY_SOURCE);
-      if (capture_this_eval) {
-        // The commit has completed and decoded is COPY_SOURCE until it is
-        // written back.  Both copies land on this same command list, so the
-        // pair always describes this full NR stack.
-        screenshot::RecordPostCopy(command_list, res.decoded);
+      if (!direct) {
+        Transition(
+            command_list, res.decoded,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COPY_SOURCE);
+        if (capture_this_eval) {
+          // The commit has completed and decoded is COPY_SOURCE until it is
+          // written back.  Both copies land on this same command list, so the
+          // pair always describes this full NR stack.
+          screenshot::RecordPostCopy(command_list, res.decoded);
+        }
+        Transition(
+            command_list, output,
+            output_rest,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            0u);
+        CopyMip0(command_list, output, res.decoded, nullptr, output_rect.x, output_rect.y);
+        Transition(
+            command_list, output,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            output_rest,
+            0u);
+        if (timers_active) {
+          gpu_timers::Mark(command_list, gpu_timers::kSlotCopyBackEnd);
+        }
+        Transition(
+            command_list, res.decoded,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        *res.DecodedState() = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
       }
-      Transition(
-          command_list, output,
-          output_rest,
-          D3D12_RESOURCE_STATE_COPY_DEST,
-          0u);
-      CopyMip0(command_list, output, res.decoded, nullptr, output_rect.x, output_rect.y);
-      Transition(
-          command_list, output,
-          D3D12_RESOURCE_STATE_COPY_DEST,
-          output_rest,
-          0u);
-      if (timers_active) {
-        gpu_timers::Mark(command_list, gpu_timers::kSlotCopyBackEnd);
-      }
-      Transition(
-          command_list, res.decoded,
-          D3D12_RESOURCE_STATE_COPY_SOURCE,
-          D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-      *res.DecodedState() = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
       // Park the read work surface back to its UAV resting state; work0
       // stays SRV until the next frame's linearize transition reclaims it.
       Transition(

@@ -13,3 +13,9 @@ for (int i=0;i<32;i++) {
     if (SodiumNR.TryAccess(m,null,out _)) throw new Exception("stale binding");
 }
 Console.WriteLine("32 fixture reloads passed");
+if (System.IO.File.Exists("out/SodiumNR.dll")) {
+    var actual=new SodiumNRHost(System.IO.Path.GetFullPath("out/SodiumNR.dll"));
+    if (actual.Start(0,System.IO.Path.GetFullPath("out/smoke")) || !actual.TryStop())
+        throw new Exception("invalid DX11 context accepted");
+    Console.WriteLine("standalone managed binding passed");
+}

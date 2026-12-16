@@ -999,7 +999,7 @@ inline constexpr NrDeclineReason kBridgeReady = NrDeclineReason::kCount;
 // Called from the game's D3D11 evaluate, outside every lock: the bring-up
 // loads DLLs (d3d12.dll, the NR runtime) and takes the Detours transaction.
 // One thread brings the bridge up; any other evaluate meanwhile declines.
-inline NrDeclineReason EnsureBridgeUp(ID3D11DeviceContext* context) {
+inline NrDeclineReason EnsureBridgeUp(ID3D11DeviceContext* context, bool probe_only = false) {
   BridgeState state = bridge_state.load(std::memory_order_acquire);
   if (state == BridgeState::kUp) return kBridgeReady;
   if (state == BridgeState::kLost) return NrDeclineReason::kBridgeLost;
@@ -1020,7 +1020,7 @@ inline NrDeclineReason EnsureBridgeUp(ID3D11DeviceContext* context) {
   // to, and no reason to create a device.  That also means no D3D12 device
   // exists to derive the requirements' GPU identity from, so it stays
   // "unknown" on the D3D11 route.
-  PreloadNrRuntime(nullptr);
+  if (!probe_only) PreloadNrRuntime(nullptr);
   {
     RuntimeLock lock(runtime_mutex);
     if (direct_load_state == DirectLoadState::Failed) {
@@ -1676,6 +1676,33 @@ inline bool RunBridge(ID3D11DeviceContext* context,
 
 inline std::atomic_bool ngx11_slot_noncore[kMaxNgxSlots] = {};
 
+// Hold runtime before the control gate, matching timestamp publication.
+// Skip one NR pass if the previous generation is still on the GPU.
+inline sodium::Frame EnterSodiumFrame() {
+  RuntimeLock lock(runtime_mutex);
+  bool ready = true;
+  if (sodium::pending.load()) {
+    if (bridge_device_live.load() && bridge.fence_done12) {
+      const auto done = bridge.fence_done12->GetCompletedValue();
+      ready = done != UINT64_MAX && done >= bridge_submitted_value.load();
+    }
+  } else {
+    ready = false; // A racing request waits for the next checked boundary.
+  }
+  return sodium::Frame(presents_observed.load(), [ready](sodium::Config c) {
+    if (!ready && c.enabled) return false;
+    nr_resolution_commit_now = true;
+    stages::configuration.store(c.before ? 1u : 8u);
+    hook_point = c.before ? kHookRender : kHookUpscaled;
+    nr_follow_input_res = c.follow != 0;
+    nr_resolution_scale = c.scale;
+    enabled = c.enabled != 0;
+    ++configuration_generation;
+    RequestHistoryReset(HistoryResetSource::kRecreate);
+    return true;
+  });
+}
+
 // The body both evaluate exports share.  `real` forwards the call with its
 // own callback type.
 template <typename Real>
@@ -1702,33 +1729,7 @@ inline NVSDK_NGX_Result Ngx11Evaluate(int slot, const char* entry,
     const BridgeDeviceLock device_lock(context);
     return real();
   };
-  // Hold runtime before the control gate, matching timestamp publication.
-  // Skip one NR pass if the previous generation is still on the GPU.
-  const auto enter = [&]() -> sodium::Frame {
-    RuntimeLock lock(runtime_mutex);
-    bool ready = true;
-    if (sodium::pending.load()) {
-      if (bridge_device_live.load() && bridge.fence_done12) {
-        const auto done = bridge.fence_done12->GetCompletedValue();
-        ready = done != UINT64_MAX && done >= bridge_submitted_value.load();
-      }
-    } else {
-      ready = false; // A racing request waits for the next checked boundary.
-    }
-    return sodium::Frame(presents_observed.load(), [ready](sodium::Config c) {
-      if (!ready && c.enabled) return false;
-      nr_resolution_commit_now = true;
-      stages::configuration.store(c.before ? 1u : 8u);
-      hook_point = c.before ? kHookRender : kHookUpscaled;
-      nr_follow_input_res = c.follow != 0;
-      nr_resolution_scale = c.scale;
-      enabled = c.enabled != 0;
-      ++configuration_generation;
-      RequestHistoryReset(HistoryResetSource::kRecreate);
-      return true;
-    });
-  };
-  const auto frame = enter();
+  const auto frame = EnterSodiumFrame();
   if (frame.bypass) return call_real();
   const stages::Scope frame_scope(stages::Point::Upscaled);
   const EvaluateChainScope chain_scope;

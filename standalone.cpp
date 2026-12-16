@@ -1,0 +1,354 @@
+#define DEBUG_LEVEL_0
+#include <windows.h>
+#include <filesystem>
+#include <fstream>
+#include <charconv>
+#include <mutex>
+#include <thread>
+#include <map>
+#include <string>
+#include <cmath>
+#include <cstring>
+namespace host {
+namespace fs=std::filesystem;
+inline fs::path base,runtime;
+inline std::thread worker;
+inline std::mutex logs;
+inline bool diagnostics=false;
+inline std::map<std::string,std::string> profile;
+template<class T> void log(T level,const char* msg) {
+  if(!diagnostics && int(level)>2) return;
+  std::lock_guard guard(logs);
+  std::ofstream(base/"SodiumNR.log",std::ios::app)<<GetTickCount64()<<" "<<msg<<'\n';
+}
+inline bool get(void*,const char*,const char* key,char* buf,size_t* n) {
+  auto it=profile.find(key);
+  if(it==profile.end() || !buf || *n<=it->second.size()) return false;
+  *n=it->second.size();
+  memcpy(buf,it->second.c_str(),*n+1); return true;
+}
+template<class T> bool get(void*,const char*,const char* key,T& value) {
+  auto it=profile.find(key);
+  if(it==profile.end()) return false;
+  auto& s=it->second;
+  std::conditional_t<std::is_same_v<T,bool>,int,T> x{};
+  auto end=s.data()+s.size();
+  auto r=std::from_chars(s.data(),end,x);
+  if(r.ec!=std::errc{} || r.ptr!=end || !std::isfinite(double(x))) return false;
+  value=T(x); return true;
+}
+// Upstream automatic migrations never write to the user's source INI.
+template<class... T> void set(T&&...) {}
+void load(fs::path file,std::string section) {
+  std::ifstream f(file);
+  if(!f) throw std::runtime_error("profile unreadable");
+  bool active=false;
+  for(std::string line;std::getline(f,line);) {
+    if(line.starts_with("\xef\xbb\xbf")) line.erase(0,3);
+    if(line.starts_with("[")) active=line==section;
+    auto i=line.find('=');
+    if(active && i!=line.npos && i>0 && line.size()<4096)
+      profile[line.substr(0,i)]=line.substr(i+1);
+  }
+}
+}
+#include "out/core/dlssnr.hpp"
+namespace nr=renodx::addons::dlss5::internal;
+namespace ss=renodx::addons::dlss5::screenshot;
+namespace st=renodx::addons::dlss5::stages;
+namespace host {
+std::mutex lifecycle;
+ID3D11DeviceContext* context=nullptr;
+bool active=false;
+unsigned sleep_mode=0, offline_passes=250;
+bool prefer_fg=false, nonblocking=false;
+ULONGLONG next_frame=0;
+HMODULE module;
+bool save() {
+  auto temp=base/"SodiumNR.tmp";
+  std::ofstream f(temp);
+  f<<"[SodiumNR]\n";
+  for(auto& [k,v]:profile) f<<k<<"="<<v<<"\n";
+  f.close();
+  return f && MoveFileExW(temp.c_str(),(base/"SodiumNR.ini").c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH);
+}
+void configure(sodium::Config c) {
+  profile["NeuralUplift"]=std::to_string(c.enabled);
+  profile["NRHookPoint"]=std::to_string(c.before);
+  profile["NRFollowInputRes"]=std::to_string(c.follow);
+  profile["NRResolutionScale"]=std::to_string(c.scale);
+  profile["NRRenderPasses"]=c.before?"1":"0";
+  profile["NRUpscaledPasses"]=c.before?"0":"1";
+  profile["NRPresentPasses"]="0";
+}
+}
+#define API extern "C" __declspec(dllexport)
+BOOL WINAPI DllMain(HMODULE m,DWORD why,LPVOID) {
+  if(why==DLL_PROCESS_ATTACH) host::module=m;
+  return TRUE;
+}
+API const sodium::Api* SodiumNR_GetApi(unsigned version) {return version==1?&sodium::api:nullptr;}
+API int SodiumNR_Start(ID3D11DeviceContext* ctx,const wchar_t* folder,const wchar_t* source) try {
+  using namespace host;
+  std::lock_guard guard(lifecycle);
+  if(context || !ctx || ctx->GetType()!=D3D11_DEVICE_CONTEXT_IMMEDIATE || !folder || !fs::path(folder).is_absolute()) return 0;
+  base=folder;
+  fs::create_directories(base);
+  profile.clear();
+  if(fs::exists(base/"SodiumNR.ini")) load(base/"SodiumNR.ini","[SodiumNR]");
+  else if(source) load(source,"[RenoDX.DLSS5]");
+  for(auto key:{"NRDiagnostics","NRDirectFinalWrite","NRPresentFgMotion",
+                "NRPresentNonBlocking","NRPresentSdrBlackCorrection","NRSleepMode"})
+    profile.try_emplace(key,"0");
+  profile.try_emplace("NRRuntimePath","nvngx_dlssnr.dll");
+  profile.try_emplace("NROfflinePasses","250");
+  profile["ConfigVersion"]="7";
+  profile["DX11Source"]="native";
+  if(profile.contains("NRShotKey")) profile["NRScreenshotKey"]=profile["NRShotKey"];
+  diagnostics=profile["NRDiagnostics"]=="1";
+  sleep_mode=0;
+  get(nullptr,nullptr,"NRSleepMode",sleep_mode);
+  offline_passes=250;
+  get(nullptr,nullptr,"NROfflinePasses",offline_passes);
+  offline_passes=std::clamp(offline_passes,1u,4096u);
+  prefer_fg=profile["NRPresentFgMotion"]=="1";
+  nonblocking=profile["NRPresentNonBlocking"]=="1";
+  nr::correct_present_black=profile["NRPresentSdrBlackCorrection"]=="1";
+  nr::direct_final_write=profile["NRDirectFinalWrite"]=="1";
+  runtime=fs::u8path(profile["NRRuntimePath"]);
+  if(runtime.empty()) runtime=L"nvngx_dlssnr.dll";
+  if(runtime.is_relative()) runtime=base/runtime;
+  log(1,("NR runtime path: "+profile["NRRuntimePath"]).c_str());
+  if(runtime.extension()!=L".dll") return 0;
+  nr::addon_module=module;
+  nr::shutting_down=false;
+  nr::LoadConfiguration();
+  nr::d3d11_present_seen=true;
+  nr::DecideDx11Route();
+  sodium::Status init{};
+  sodium::read(&init,sizeof(init));
+  auto c=init.desired;
+  c.scale=std::clamp(c.scale,.5f,1.f);
+  configure(c);
+  st::configuration=c.before?1:8;
+  nr::nr_resolution_scale=c.scale;
+  sodium::start(c);
+  for(auto& [key,value]:profile) {
+    if(key.starts_with("NRModel"))
+      log(2,("Preserved only, no verified WEIGHTS_HT binding: "+key).c_str());
+  }
+  if(!save()){ sodium::stop(); return 0; }
+  ss::internal::shutdown_requested=false;
+  ss::internal::worker_started=false;
+  ctx->AddRef(); context=ctx; active=true;
+  log(1,"standalone DX11 started");
+  return 1;
+} catch(...) {return 0;}
+// Call from the host outside device locks, only while its Studio is foreground.
+API unsigned SodiumNR_BackgroundDelay(unsigned studio,unsigned fg) {
+  std::lock_guard guard(host::lifecycle);
+  if(!host::active || !studio) { host::next_frame=0; return 0; }
+  const auto now=GetTickCount64();
+  unsigned interval=host::sleep_mode==1 && !fg ? 1000 : 500;
+  unsigned wait=unsigned(std::min<ULONGLONG>(interval,host::next_frame>now?host::next_frame-now:0));
+  host::next_frame=now+wait+interval;
+  return wait;
+}
+API int SodiumNR_Frame() try {
+  std::lock_guard guard(host::lifecycle);
+  if(!host::active) return 0;
+  ++nr::presents_observed;
+  nr::last_present_steady_ns=nr::SteadyNowNs();
+  nr::evaluates_since_present=0;
+  nr::RunLifecycleTick(nr::SteadyNowNs(),true);
+  return 1;
+} catch(...) {return 0;}
+API int SodiumNR_Created(const NVSDK_NGX_Handle* h,unsigned feature,const NVSDK_NGX_Parameter* p) try {
+  std::lock_guard guard(host::lifecycle);
+  if(!host::active || !h || !p) return 0;
+  const renodx::addons::dlss5::bridge::ParameterView view(p,nullptr);
+  renodx::addons::dlss5::RuntimeLock lock(nr::runtime_mutex);
+  nr::RegisterCreatedFeatureLocked(h,NVSDK_NGX_Feature(feature),&view);
+  return 1;
+} catch(...) {return 0;}
+API int SodiumNR_Releasing(NVSDK_NGX_Handle* h) try {
+  std::lock_guard guard(host::lifecycle);
+  if(!host::active || !h) return 0;
+  nr::BridgeDeviceLock device(host::context);
+  renodx::addons::dlss5::RuntimeLock lock(nr::runtime_mutex);
+  nr::ForgetSourceHandleLocked(h);
+  nr::RetireBridgeSetLocked(h);
+  return 1;
+} catch(...) {return 0;}
+using Forward=NVSDK_NGX_Result (*)(void*);
+API NVSDK_NGX_Result SodiumNR_Evaluate(ID3D11DeviceContext* ctx,const NVSDK_NGX_Handle* h,
+ const NVSDK_NGX_Parameter* p,Forward fn,void* data) {
+  if(!fn) return NVSDK_NGX_Result_FAIL_InvalidParameter;
+  std::unique_lock guard(host::lifecycle,std::try_to_lock);
+  if(!guard || !host::active || !h || !p || ctx!=host::context) return fn(data);
+  bool called=false;
+  NVSDK_NGX_Result result=NVSDK_NGX_Result_FAIL_InvalidParameter;
+  auto once=[&] { if(!called){called=true; result=fn(data);} return result; };
+  try {return nr::Ngx11Evaluate(0,"SodiumNR",ctx,h,p,once);}
+  catch(...) {return once();}
+}
+API int SodiumNR_Stop() try {
+  std::lock_guard guard(host::lifecycle);
+  if(!host::context) return 1;
+  host::active=false;
+  sodium::stop();
+  if(!nr::Shutdown()) return 0;
+  ss::SignalShutdown();
+  if(host::worker.joinable()) host::worker.join();
+  sodium::Status status{}; sodium::read(&status,sizeof(status));
+  host::configure(status.desired);
+  bool ok=host::save();
+  host::context->Release(); host::context=nullptr;
+  return ok;
+} catch(...) {return 0;}
+
+
+// Probe the real bridge before NGX creation. No model is loaded or evaluated.
+API int SodiumNR_Probe() try {
+  using namespace nr;
+  std::lock_guard guard(host::lifecycle);
+  if(!host::active || nr::intercepted_evaluations.load() || bridge_submitted_value.load() ||
+     EnsureBridgeUp(host::context,true)!=kBridgeReady) return 0;
+  D3D11_TEXTURE2D_DESC desc{};
+  desc.Width=desc.Height=64;
+  ID3D11Texture2D* t11=nullptr;
+  ID3D12Resource* t12=nullptr;
+  auto hr=CreateSharedTwin(desc,DXGI_FORMAT_R16G16B16A16_FLOAT,
+      D3D11_BIND_SHADER_RESOURCE|D3D11_BIND_UNORDERED_ACCESS,&t11,&t12);
+  bool shared=SUCCEEDED(hr) && t12 && t12->GetDesc().Width==64;
+  if(t11) t11->Release();
+  if(t12) t12->Release();
+  if(!shared || !bridge.depth_cs) return 0;
+  if(FAILED(bridge.context11->Signal(bridge.fence_in11,1))) return 0;
+  bridge.context11->Flush();
+  auto deadline=GetTickCount64()+2000;
+  while(bridge.fence_in12->GetCompletedValue()<1 && GetTickCount64()<deadline) Sleep(1);
+  if(bridge.fence_in12->GetCompletedValue()!=1) return 0;
+  bridge_submitted_value=1;
+  if(FAILED(bridge.queue->Signal(bridge.fence_out12,1)) ||
+     FAILED(bridge.queue->Signal(bridge.fence_done12,1))) return 0;
+  return DrainBridgeQueue() && bridge.fence_out11->GetCompletedValue()==1;
+} catch(...) {return 0;}
+
+// Host passes synchronized guides, never stale captures. The host owns the
+// backbuffer and must not also call Evaluate for a Present-only frame.
+struct Guides {
+  ID3D11Texture2D *motion,*depth;
+  unsigned width,height,flags;
+  float scale_x,scale_y;
+};
+struct Surface {
+  unsigned size,encoding,reset,multiplier;
+  ID3D11Texture2D* color;
+  Guides game,fg;
+};
+namespace host {
+bool present(const Surface& f,bool offline) {
+  using namespace nr;
+  if(!active || !f.color || !enabled.load() || f.size!=sizeof(f) ||
+     !f.multiplier || f.multiplier>8) return false;
+  auto valid=[](const Guides& g) {
+    if(!g.motion || !g.depth || !g.width || !g.height ||
+       !std::isfinite(g.scale_x) || !std::isfinite(g.scale_y)) return false;
+    for(auto t:{g.motion,g.depth}) {
+      D3D11_TEXTURE2D_DESC d{}; t->GetDesc(&d);
+      if(d.Width<g.width || d.Height<g.height || d.SampleDesc.Count!=1) return false;
+    }
+    return true;
+  };
+  bool use_fg=prefer_fg || !valid(f.game);
+  auto& g=use_fg?f.fg:f.game;
+  if(!valid(g)) return false;
+  for(auto t:{g.motion,g.depth,f.color}) {
+    ID3D11Device *owner=nullptr,*current=nullptr;
+    t->GetDevice(&owner); context->GetDevice(&current);
+    bool same=owner==current;
+    owner->Release(); current->Release();
+    if(!same) return false;
+  }
+  D3D11_TEXTURE2D_DESC d{}; f.color->GetDesc(&d);
+  PresentTarget target{};
+  target.capture_display=true;
+  target.ui_correction=present_ui_correction.load();
+  if(f.encoding==3 && d.Format==DXGI_FORMAT_R16G16B16A16_FLOAT) {
+    target.hdr_mode=1;
+    target.units={renodx::dlss5::codec::Encoding::Linear,true,80.f,false};
+  } else if(f.encoding==2 && d.Format==DXGI_FORMAT_R10G10B10A2_UNORM) {
+    target.hdr_mode=2;
+    target.units={renodx::dlss5::codec::Encoding::Pq,true,10000.f,true};
+  } else if(f.encoding!=1 || (d.Format!=DXGI_FORMAT_R8G8B8A8_UNORM &&
+             d.Format!=DXGI_FORMAT_B8G8R8A8_UNORM)) return false;
+  if(target.hdr_mode && codec_mode!=1 && codec_mode!=3)
+    target.divisor=renodx::dlss5::codec::PresentDivisor(target.units,
+      present_white_nits>0?present_white_nits.load():diffuse_white_nits.load(),
+      paper_white_scale.load(),pq_calibration.load());
+  if(!offline && nonblocking && bridge_device_live && bridge.fence_done12 &&
+     bridge.fence_done12->GetCompletedValue()<bridge_submitted_value.load()) return false;
+  PrimeNgxLoaderSymbols(nullptr);
+  static int jobs[2];
+  std::optional<renodx::addons::dlss5::RuntimeLock> stream_lock; stream_lock.emplace(runtime_mutex);
+  auto& stream=present_streams[&jobs[offline]];
+  FeatureState contract{};
+  contract.input_width=g.width; contract.input_height=g.height;
+  contract.create_flags=g.flags;
+  contract.has_motion_scale_x=contract.has_motion_scale_y=true;
+  contract.motion_scale_x=g.scale_x; contract.motion_scale_y=g.scale_y;
+  auto& block=FillPresentBlock(&stream,f.color,g.motion,g.depth,contract,d.Width,d.Height,
+      use_fg?1.f:1.f/f.multiplier,f.reset);
+  target.workset_key=reinterpret_cast<const ID3D12Resource*>(&stream);
+  stream_lock.reset();
+  st::Scope stage(st::Point::Present,st::Plan{64});
+  const auto before=successful_evaluations.load();
+  bool ok=RunBridge(context,stream.Handle(),&block,nullptr,&target) && successful_evaluations.load()!=before;
+  if(!offline) sodium::result(ok,last_input_width,last_input_height,last_output_width,last_output_height);
+  return ok;
+}
+}
+API int SodiumNR_Present(const Surface* f) try {
+  std::unique_lock guard(host::lifecycle,std::defer_lock);
+  if(host::nonblocking) { if(!guard.try_lock()) return 0; }
+  else guard.lock();
+  if(!f || !host::active) return 0;
+  const auto frame=nr::EnterSodiumFrame();
+  return !frame.bypass && host::present(*f,false);
+} catch(...) {return 0;}
+
+// A dedicated frozen capture, never a live swapchain. Restore the input on
+// each pass, accumulating only model history. Leave source untouched.
+API unsigned SodiumNR_Offline(const Surface* f,ID3D11Texture2D* source,
+                            int (*cancel)(void*),void* data) try {
+  std::unique_lock guard(host::lifecycle,std::try_to_lock);
+  if(!guard || !host::active || !f || f->size!=sizeof(Surface) || !source ||
+     !f->color || source==f->color) return 0;
+  D3D11_TEXTURE2D_DESC a{},b{};
+  source->GetDesc(&a); f->color->GetDesc(&b);
+  if(a.Width!=b.Width || a.Height!=b.Height || a.Format!=b.Format ||
+     a.ArraySize!=1 || b.ArraySize!=1 || a.MipLevels!=1 || b.MipLevels!=1 ||
+     a.SampleDesc.Count!=1 || b.SampleDesc.Count!=1 || b.Usage!=D3D11_USAGE_DEFAULT) return 0;
+  ID3D11Device *owner=nullptr,*current=nullptr;
+  host::context->GetDevice(&current);
+  for(auto t:{source,f->color}) {
+    t->GetDevice(&owner);
+    owner->Release();
+    if(owner!=current) {current->Release();return 0;}
+  }
+  current->Release();
+  auto input=*f;
+  unsigned done=0;
+  for(unsigned n=0;n<host::offline_passes+8 && done<host::offline_passes;n++) {
+    if(cancel && cancel(data)) break;
+    input.reset=done==0;
+    host::context->CopyResource(input.color,source);
+    bool ok=host::present(input,true);
+    if(!nr::DrainBridgeQueue()) return 0;
+    nr::RunLifecycleTick(nr::SteadyNowNs(),true);
+    if(ok) ++done;
+    else if(done || nr::direct_load_state==nr::DirectLoadState::Failed) return 0;
+  }
+  return done;
+} catch(...) {return 0;}

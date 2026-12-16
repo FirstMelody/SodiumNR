@@ -1,3 +1,5 @@
+**Standalone SodiumNR.dll** - [DX11 host API, build, migration and 41 settings](STANDALONE.md)
+
 **SodiumNR DX11** - [Build, control API and validation (Chinese)](SODIUM.md)
 
 # RenoDX DLSS Neural Rendering add-on

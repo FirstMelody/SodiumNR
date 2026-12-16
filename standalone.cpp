@@ -154,9 +154,77 @@ API unsigned SodiumNR_BackgroundDelay(unsigned studio,unsigned fg) {
   host::next_frame=now+wait+interval;
   return wait;
 }
+namespace host {
+struct Range { const nr::Setting& setting; float low=0, high=1; };
+using namespace renodx::addons::dlss5::internal;
+constexpr Range controls[]={
+ {kSetIntensity,0,2},{kSetPreset,0,3},{kSetStyle,0,2},
+ {kSetLocalTone,0,2},{kSetLocalStructure,0,2},{kSetSkinIndependent},
+ {kSetSkinStructure,-1,1},{kSetAutoMask},{kSetUiCorrection},{kSetDetailStability,0,2},
+ {kSetLookMode},{kSetLookStrength,0,2},{kSetLookBrighten,0,2},{kSetLookDarken,0,2},
+ {kSetLookColour,0,2},{kSetLookHue,0,2},{kSetLookTone,0,2},{kSetLookShadows,0,2},
+ {kSetLookMidtones,0,2},{kSetLookHighlights,0,2},{kSetLookDetail,0,2},
+ {kSetLookDetailRadius,.25f,4},{kSetLookHalo},{kSetLookHaloBrightSide},
+ {kSetLookMaxBrighten,0,4},{kSetLookMaxDarken,0,4},{kSetLookMaxColour,0,2},
+ {kSetLookStabilize,0,2},{kSetLookStabilizeMs,10,250},{kSetLookStabilizeDetail},
+ {kSetLookUpsample,0,3},{kSetTransferMode},{kSetTransferStrength},{kSetColorStrength},
+ {kSetChromaClamp,.25f,2},{kSetStyleHighlightGuard,0,2},{kSetNeuralFloorGuard},
+ {kSetCostMeter},{kSetGpuTimers}
+};
+struct Row { char key[48]; float value,stock,low,high; unsigned kind; };
+static_assert(sizeof(Row)==68);
+float staged[std::size(controls)]{};
+bool pending=false;
+void apply_controls(){
+  if(!pending)return;
+  pending=false;
+  auto effect=nr::SettingEffect::kNone;
+  for(size_t i=0;i<std::size(controls);++i){
+    auto& s=controls[i].setting;
+    if(s.Get()==staged[i])continue;
+    s.Store(staged[i]);
+    effect=std::max(effect,s.effect);
+  }
+  nr::ApplySettingEffect(effect);
+}
+}
+// Versioned fixed-width snapshot. Validate the entire batch before queuing it.
+API int SodiumNR_SettingsV1(host::Row* rows,unsigned count,unsigned write) try {
+  std::lock_guard guard(host::lifecycle);
+  constexpr unsigned n=std::size(host::controls);
+  if(!host::active)return 0;
+  if(!rows)return write?0:n;
+  if(count!=n)return 0;
+  for(unsigned i=0;i<n;++i){
+    auto& r=rows[i];
+    auto& c=host::controls[i];
+    auto& s=c.setting;
+    unsigned kind=s.b?2:s.u?1:0;
+    if(!write){
+      r={};
+      strcpy_s(r.key,s.key);
+      r.value=host::pending?host::staged[i]:s.Get();
+      r.stock=s.fallback;r.low=c.low;r.high=c.high;r.kind=kind;
+    }else if(strncmp(r.key,s.key,sizeof(r.key)) || !std::isfinite(r.value) ||
+      r.value<c.low || r.value>c.high || (kind && std::trunc(r.value)!=r.value))return 0;
+  }
+  if(write){
+    auto updated=host::profile;
+    for(unsigned i=0;i<n;++i){
+      auto& s=host::controls[i].setting;
+      float v=rows[i].value;
+      updated[s.key]=s.f?std::to_string(v):std::to_string(int(v));
+    }
+    host::profile.swap(updated);
+    for(unsigned i=0;i<n;++i)host::staged[i]=rows[i].value;
+    host::pending=true;
+  }
+  return n;
+} catch(...) {return 0;}
 API int SodiumNR_Frame() try {
   std::lock_guard guard(host::lifecycle);
   if(!host::active) return 0;
+  host::apply_controls();
   ++nr::presents_observed;
   nr::last_present_steady_ns=nr::SteadyNowNs();
   nr::evaluates_since_present=0;
@@ -196,6 +264,7 @@ API int SodiumNR_Stop() try {
   std::lock_guard guard(host::lifecycle);
   if(!host::context) return 1;
   host::active=false;
+  host::pending=false;
   sodium::stop();
   if(!nr::Shutdown()) return 0;
   ss::SignalShutdown();

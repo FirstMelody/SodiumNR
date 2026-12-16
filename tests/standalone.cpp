@@ -37,6 +37,27 @@ int main(){
  assert(!BackgroundDelay(0,0) && !BackgroundDelay(1,1) && BackgroundDelay(1,1)<=500);
  assert(!Start(c.Get(),path.c_str(),nullptr));
  assert(Probe());
+ struct Row {char key[48];float value,stock,low,high;unsigned kind;};
+ LOAD(SettingsV1,int,Row*,unsigned,unsigned);
+ Row rows[39]{};
+ assert(SettingsV1(nullptr,0,0)==39 && SettingsV1(rows,39,0)==39);
+ assert(!strcmp(rows[0].key,"NRIntensity"));
+ if(i)assert(rows[0].value==.625f);
+ const float before=rows[0].value;
+ rows[0].value=.25f;
+ rows[38].value=2;
+ assert(!SettingsV1(rows,39,1) && !SettingsV1(rows,38,1));
+ assert(SettingsV1(rows,39,0)==39 && rows[0].value==before);
+ for(auto& row:rows){
+   assert(row.low<=row.stock && row.stock<=row.high);
+   row.value=row.stock;
+ }
+ rows[0].value=.625f;
+ rows[10].value=1;
+ rows[11].value=1.25f;
+ assert(SettingsV1(rows,39,1)==39 && Frame());
+ assert(SettingsV1(rows,39,0)==39 && rows[0].value==.625f &&
+        rows[10].value==1 && rows[11].value==1.25f);
  unsigned handle=10;
  renodx::addons::dlss5::bridge::OwnedParameters p;
  D3D11_TEXTURE2D_DESC desc{};

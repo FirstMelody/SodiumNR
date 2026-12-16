@@ -16,12 +16,12 @@
 
 ## 宿主约定
 
-所有导出使用 SodiumNR_ 前缀、Windows x64 ABI。C# 适配器使用绝对路径加载，单实例。先在渲染线程调用 Start(immediateContext, profileDirectory, optionalSourceIni)。目录必须是单独可写的绝对路径。首次启动可从明确指定的 UTF-8 INI 的 [RenoDX.DLSS5] 读取，后续使用该目录的 SodiumNR.ini 中的 [SodiumNR]。仅导入可信配置，NRRuntimePath 会决定加载哪个 DLL。相对路径以独立目录为基准。配置按行解析 key=value，启动和正常停止时以临时文件替换自有 INI，日志写入 SodiumNR.log。多层计划归一为单层。v10 未识别键仅透传。没有后台监视配置文件。
+所有导出使用 SodiumNR_ 前缀、Windows x64 ABI。C# 适配器使用绝对路径加载，单实例。先在渲染线程调用 Start(immediateContext, profileDirectory, optionalSourceIni)。目录必须是单独可写的绝对路径。首次启动可从明确指定的 UTF-8 INI 的 [RenoDX.DLSS5] 读取，后续使用该目录的 SodiumNR.ini 中的 [SodiumNR]。仅导入可信配置，NRRuntimePath 会决定加载哪个 DLL。相对路径以独立目录为基准。配置按行解析 key=value，启动和正常停止时以临时文件替换自有 INI，日志写入 SodiumNR.log。同一执行位置支持 1 至 4 遍推理。v10 未识别键仅透传。没有后台监视配置文件。
 
 - Probe 可在首次评估前调用一次，分配私有 D3D12 桥、共享 FP16 纹理和围栏，验证互操作。它不加载模型。正式使用可跳过此探针。
 - 每个渲染帧开始调用 Frame 一次，驱动回收、计时和热键。NGX D3D11 创建 DLSS 成功后将同一 handle、feature、参数指针传给 Created。销毁前调用 Releasing。仅传入有效的 NGX C++ 参数对象。
 - Evaluate(ctx, handle, parameters, original, data) 包裹真实评估。original 是返回 NGX 结果的同步非托管回调，参数为 data。回调必须使用传入的同一参数块执行原始评估，禁止绕回包装器、抛异常或重入生命周期。原始评估由此入口转发，宿主不要再调用一次。缺失资源、错误上下文和桥忙时保留原始调用。
-- Control(null, out status) 查询，Control(config, out status) 提交。沿用 v1 表，字段和能力参考 SODIUM.md。切换只在下一次评估或独立 Present 的边界应用。Committed 只说明已应用设置，实际工作检查 Delivered 和 Sample。模型键没有可写能力。
+- Control(null, out status) 查询，Control(config, out status) 提交。沿用 v1 表，字段和能力参考 SODIUM.md。切换只在下一次评估或独立 Present 的边界应用。Committed 只说明已应用设置，实际工作检查 Delivered 和 Sample。模型键由独立批量接口管理。
 - Present(Surface) 是显式选择的最终呈现入口，同一帧不要再用 Evaluate 注入。传入渲染完成且可写的颜色纹理、同设备且同步的 Game/FG 引导和正确的运动缩放、尺寸、NGX 标志、重置位和倍率 1 至 8。Encoding 1 对应 SDR RGBA8/BGRA8，2 对应 PQ RGB10A2，3 对应 scRGB FP16。无匹配引导时传空，未交付时保留原图。宿主负责选择该入口，控制表 Before 只描述 NGX 顺序。
 - Offline 使用单独的可写目标和同格式冻结源，不能传交换链。提供静态引导。同步执行，调用前暂停实时注入。可传无重入的取消回调，非零表示结束。返回成功遍数，只有达到配置值才采用目标。未完成时继续使用源。与实时路径共享设备及部分状态，建议隔离会话。
 - BackgroundDelay(studio,fg) 返回宿主应在设备锁之外等待的毫秒数。studio 仅在宿主工作室前台时为真。离开时传 false 重置节奏。
@@ -41,17 +41,24 @@
 | NRShotKey | 映射至上游截图热键，沿用前台检查和捕获流程，退出时 join 工作线程。已验证迁移，未实测截图 |
 | NRSleepMode | 工作室前台默认 2 fps，模式 1 无插帧时 1 fps。其他模式退回 2 fps，未实现最小化。已测试返回延时 |
 | NRVulkanPresent | 保留值。独立 DX11 无 Vulkan 设备、引导或呈现队列，不支持 |
-| 下列全部 31 个 NRModel 键 | 只读迁移、落盘保留并记警告，未修改权重，不作为可用控制 |
+| 下列全部 31 个 NRModel 键 | 指定 FP16 模型可调整，重载 SodiumXIV 后生效 |
 
-### 模型证据和缺口
+### 模型权重与多遍推理
 
 本机只读检查 Generic v10 缓存和 FP16 DLL。使用已安装的 pefile 可复核，不执行 DLL。
 
     python -X utf8 audit_model.py <ini> <runtime> --generic <generic>
 
-FP16 SHA256 为 CDFA6C1EC784867182164C7836F324F087B5C9F374D0C9FE46F54999FEABF3ED。RT_RCDATA/WEIGHTS_HT 共 147695410 字节，读到 153 条记录，长度和容器尾部吻合。31 个完整键名在 Generic 中全部存在，在 FP16 DLL 的 ASCII/UTF-16 字符串中全部缺失。Generic 的说明指向 Old 模型学习权重编辑。公开 SDK 和当前源码没有给出这组键对应的张量布局、量化、通道排列、方向向量或安全重载协议。键名缺失本身不能证明运行库没有其他接口。已解析的记录头不足以确定每个元素的语义，不能据此猜偏移写入。以下逐项均未生效。
+FP16 SHA256 为 CDFA6C1EC784867182164C7836F324F087B5C9F374D0C9FE46F54999FEABF3ED。RT_RCDATA/WEIGHTS_HT 共 147695410 字节，读到 153 条记录，长度和容器尾部吻合。仅此版本允许修改。按层名和层内相对位置分别读取 FP16 权重与 FP32 查询缩放。独立版只修改本次加载的模型数据私有页，不更改磁盘上的 DLL。模型共享、布局不符或所需方向数据缺失时放弃整批权重。释放时还原原始字节。三项独立方向使用 StageSodiumNR.ps1 从本地已知版本的旧插件读取的 directions.bin，不随插件分发。
 
-| 键 | 需要验证的内部位置 |
+SodiumNR_SettingsV1 读取或批量提交 102 项，每行 68 字节。NRPasses 选择 1 到 4 遍，同一时刻只在超分前或超分后执行。每遍独立控制强度、迁移与色彩，关闭跟随第一遍后可调整该遍的风格、结构和遮罩。遍数与普通设置在下一帧生效。提交模型参数后需重新加载 SodiumXIV。正常卸载写入 INI。SodiumNR_ModelState 返回 0 原始、1 等待加载、2 已写入、3 等待重载、-1 不支持。未初始化便保留在进程中的运行库需要重启游戏。
+
+    tests\model.cmd <本地运行库绝对路径> <directions.bin 绝对路径>
+    smoke.cmd <本地运行库绝对路径>
+
+前者验证 31 项逐项变化和组合后逐字节还原。后者用真实 DX11 设备及模拟 NGX 参数验证转发、持久化、未初始化模型的共享保护。测试不衡量真实推理画质。
+
+| 键 | 对应位置 |
 |---|---|
 | NRModelChromaDirection | 首层学习方向及归一化系数 |
 | NRModelDecoderBroadQGain | 对应注意力块的 Q 缩放 |

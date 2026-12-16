@@ -52,6 +52,31 @@ void load(fs::path file,std::string section) {
   }
 }
 }
+#include "model_axes.h"
+namespace host {
+std::atomic_uint32_t passes{1};
+std::atomic<float> model[axes::count]{};
+axes::Values initial=axes::stock();
+axes::Directions directions{};
+bool has_directions=false;
+int model_state=0;
+void load_model(){
+  initial=axes::stock();
+  for(unsigned i=0;i<axes::count;i++){
+    auto name=std::string("NRModel")+axes::names[i];
+    float value=initial[i];
+    if(get(nullptr,nullptr,name.c_str(),value) && value>=(i<25?0.f:-2.f) && value<=2.f)
+      initial[i]=value;
+    model[i]=initial[i];
+  }
+  std::ifstream input(base/"directions.bin",std::ios::binary);
+  has_directions=bool(input.read((char*)&directions,sizeof directions));
+  for(auto& row:directions)for(auto v:row)if(!std::isfinite(v)||std::abs(v)>1)has_directions=false;
+  model_state=initial==axes::stock()?0:1;
+}
+void apply_model(HMODULE module,const std::string& sha,bool exclusive);
+void restore_model(HMODULE module);
+}
 #include "out/core/dlssnr.hpp"
 namespace nr=renodx::addons::dlss5::internal;
 namespace ss=renodx::addons::dlss5::screenshot;
@@ -72,13 +97,15 @@ bool save() {
   f.close();
   return f && MoveFileExW(temp.c_str(),(base/"SodiumNR.ini").c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH);
 }
+#include "model_resource.h"
 void configure(sodium::Config c) {
   profile["NeuralUplift"]=std::to_string(c.enabled);
   profile["NRHookPoint"]=std::to_string(c.before);
   profile["NRFollowInputRes"]=std::to_string(c.follow);
   profile["NRResolutionScale"]=std::to_string(c.scale);
-  profile["NRRenderPasses"]=c.before?"1":"0";
-  profile["NRUpscaledPasses"]=c.before?"0":"1";
+  auto n=profile["NRPasses"];
+  profile["NRRenderPasses"]=c.before?n:"0";
+  profile["NRUpscaledPasses"]=c.before?"0":n;
   profile["NRPresentPasses"]="0";
 }
 }
@@ -122,7 +149,13 @@ API int SodiumNR_Start(ID3D11DeviceContext* ctx,const wchar_t* folder,const wcha
   if(runtime.extension()!=L".dll") return 0;
   nr::addon_module=module;
   nr::shutting_down=false;
+  load_model();
+  unsigned stack=1;
+  get(nullptr,nullptr,"NRPasses",stack);
+  passes=std::clamp(stack,1u,4u);
+  profile["NRPasses"]=std::to_string(passes.load());
   nr::LoadConfiguration();
+  nr::stack_passes=passes.load();
   nr::d3d11_present_seen=true;
   nr::DecideDx11Route();
   sodium::Status init{};
@@ -130,13 +163,10 @@ API int SodiumNR_Start(ID3D11DeviceContext* ctx,const wchar_t* folder,const wcha
   auto c=init.desired;
   c.scale=std::clamp(c.scale,.5f,1.f);
   configure(c);
-  st::configuration=c.before?1:8;
+  st::configuration=passes.load()*(c.before?1u:8u);
   nr::nr_resolution_scale=c.scale;
   sodium::start(c);
-  for(auto& [key,value]:profile) {
-    if(key.starts_with("NRModel"))
-      log(2,("Preserved only, no verified WEIGHTS_HT binding: "+key).c_str());
-  }
+
   if(!save()){ sodium::stop(); return 0; }
   ss::internal::shutdown_requested=false;
   ss::internal::worker_started=false;
@@ -157,6 +187,40 @@ API unsigned SodiumNR_BackgroundDelay(unsigned studio,unsigned fg) {
 namespace host {
 struct Range { const nr::Setting& setting; float low=0, high=1; };
 using namespace renodx::addons::dlss5::internal;
+constexpr nr::Setting passSetting{"NRPasses",&passes,1u,nr::SettingEffect::kHistory};
+constexpr nr::Setting modelSettings[]={
+ {"NRModelStyleSensitivity",&model[0],1.f,nr::SettingEffect::kNone},
+ {"NRModelToneSensitivity",&model[1],1.f,nr::SettingEffect::kNone},
+ {"NRModelStructureSensitivity",&model[2],1.f,nr::SettingEffect::kNone},
+ {"NRModelSkinSensitivity",&model[3],1.f,nr::SettingEffect::kNone},
+ {"NRModelMaskSensitivity",&model[4],1.f,nr::SettingEffect::kNone},
+ {"NRModelEncoderShallowQGain",&model[5],1.f,nr::SettingEffect::kNone},
+ {"NRModelEncoderDeepQGain",&model[6],1.f,nr::SettingEffect::kNone},
+ {"NRModelGlobalAttentionQGain",&model[7],1.f,nr::SettingEffect::kNone},
+ {"NRModelDecoderBroadQGain",&model[8],1.f,nr::SettingEffect::kNone},
+ {"NRModelDecoderMediumQGain",&model[9],1.f,nr::SettingEffect::kNone},
+ {"NRModelDecoderEntryQGain",&model[10],1.f,nr::SettingEffect::kNone},
+ {"NRModelDecoderFineQGain",&model[11],1.f,nr::SettingEffect::kNone},
+ {"NRModelSkip512Gain",&model[12],1.f,nr::SettingEffect::kNone},
+ {"NRModelSkip256Gain",&model[13],1.f,nr::SettingEffect::kNone},
+ {"NRModelSkip128Gain",&model[14],1.f,nr::SettingEffect::kNone},
+ {"NRModelSkip64Gain",&model[15],1.f,nr::SettingEffect::kNone},
+ {"NRModelFullLowGain",&model[16],1.f,nr::SettingEffect::kNone},
+ {"NRModelFullSourceGain",&model[17],1.f,nr::SettingEffect::kNone},
+ {"NRModelHistoryHeadGain",&model[18],1.f,nr::SettingEffect::kNone},
+ {"NRModelVitFfnResidualGain",&model[19],1.f,nr::SettingEffect::kNone},
+ {"NRModelVitAttentionResidualGain",&model[20],1.f,nr::SettingEffect::kNone},
+ {"NRModelMidAttentionGain",&model[21],1.f,nr::SettingEffect::kNone},
+ {"NRModelLateAttentionGain",&model[22],1.f,nr::SettingEffect::kNone},
+ {"NRModelDecoderSkipGain",&model[23],1.f,nr::SettingEffect::kNone},
+ {"NRModelRgbHeadGain",&model[24],1.f,nr::SettingEffect::kNone},
+ {"NRModelStyleOffset",&model[25],0.f,nr::SettingEffect::kNone},
+ {"NRModelToneOffset",&model[26],0.f,nr::SettingEffect::kNone},
+ {"NRModelStructureOffset",&model[27],0.f,nr::SettingEffect::kNone},
+ {"NRModelChromaDirection",&model[28],0.f,nr::SettingEffect::kNone},
+ {"NRModelLumaDirection",&model[29],0.f,nr::SettingEffect::kNone},
+ {"NRModelNoiseDirection",&model[30],0.f,nr::SettingEffect::kNone},
+};
 constexpr Range controls[]={
  {kSetIntensity,0,2},{kSetPreset,0,3},{kSetStyle,0,2},
  {kSetLocalTone,0,2},{kSetLocalStructure,0,2},{kSetSkinIndependent},
@@ -169,7 +233,49 @@ constexpr Range controls[]={
  {kSetLookStabilize,0,2},{kSetLookStabilizeMs,10,250},{kSetLookStabilizeDetail},
  {kSetLookUpsample,0,3},{kSetTransferMode},{kSetTransferStrength},{kSetColorStrength},
  {kSetChromaClamp,.25f,2},{kSetStyleHighlightGuard,0,2},{kSetNeuralFloorGuard},
- {kSetCostMeter},{kSetGpuTimers}
+ {kSetCostMeter},{kSetGpuTimers},
+ {passSetting,1,4},{kSetChainedHistory},
+ {kSetPassIntensity[0],0,2},{kSetPassTransfer[0]},{kSetPassColor[0]},{kSetPassFollow[0]},
+ {kSetPassStyle[0],0,2},{kSetPassLocalTone[0],0,2},{kSetPassStructure[0],0,2},
+ {kSetPassSkin[0],-1,1},{kSetPassAutoMask[0]},{kSetPassUiCorrection[0]},
+ {kSetPassIntensity[1],0,2},{kSetPassTransfer[1]},{kSetPassColor[1]},{kSetPassFollow[1]},
+ {kSetPassStyle[1],0,2},{kSetPassLocalTone[1],0,2},{kSetPassStructure[1],0,2},
+ {kSetPassSkin[1],-1,1},{kSetPassAutoMask[1]},{kSetPassUiCorrection[1]},
+ {kSetPassIntensity[2],0,2},{kSetPassTransfer[2]},{kSetPassColor[2]},{kSetPassFollow[2]},
+ {kSetPassStyle[2],0,2},{kSetPassLocalTone[2],0,2},{kSetPassStructure[2],0,2},
+ {kSetPassSkin[2],-1,1},{kSetPassAutoMask[2]},{kSetPassUiCorrection[2]},
+ {modelSettings[0],0,2},
+ {modelSettings[1],0,2},
+ {modelSettings[2],0,2},
+ {modelSettings[3],0,2},
+ {modelSettings[4],0,2},
+ {modelSettings[5],0,2},
+ {modelSettings[6],0,2},
+ {modelSettings[7],0,2},
+ {modelSettings[8],0,2},
+ {modelSettings[9],0,2},
+ {modelSettings[10],0,2},
+ {modelSettings[11],0,2},
+ {modelSettings[12],0,2},
+ {modelSettings[13],0,2},
+ {modelSettings[14],0,2},
+ {modelSettings[15],0,2},
+ {modelSettings[16],0,2},
+ {modelSettings[17],0,2},
+ {modelSettings[18],0,2},
+ {modelSettings[19],0,2},
+ {modelSettings[20],0,2},
+ {modelSettings[21],0,2},
+ {modelSettings[22],0,2},
+ {modelSettings[23],0,2},
+ {modelSettings[24],0,2},
+ {modelSettings[25],-2,2},
+ {modelSettings[26],-2,2},
+ {modelSettings[27],-2,2},
+ {modelSettings[28],-2,2},
+ {modelSettings[29],-2,2},
+ {modelSettings[30],-2,2},
+
 };
 struct Row { char key[48]; float value,stock,low,high; unsigned kind; };
 static_assert(sizeof(Row)==68);
@@ -185,6 +291,9 @@ void apply_controls(){
     s.Store(staged[i]);
     effect=std::max(effect,s.effect);
   }
+  nr::stack_passes=passes.load();
+  const auto plan=passes.load()*(st::Snapshot().Count(st::Point::Render)?1u:8u);
+  if(st::configuration.exchange(plan)!=plan)++nr::configuration_generation;
   nr::ApplySettingEffect(effect);
 }
 }
@@ -221,6 +330,12 @@ API int SodiumNR_SettingsV1(host::Row* rows,unsigned count,unsigned write) try {
   }
   return n;
 } catch(...) {return 0;}
+API int SodiumNR_ModelState(){
+  std::lock_guard guard(host::lifecycle);
+  for(unsigned i=0;i<axes::count;i++)
+    if(host::model[i].load()!=host::initial[i])return 3;
+  return host::model_state;
+}
 API int SodiumNR_Frame() try {
   std::lock_guard guard(host::lifecycle);
   if(!host::active) return 0;
@@ -267,6 +382,8 @@ API int SodiumNR_Stop() try {
   host::pending=false;
   sodium::stop();
   if(!nr::Shutdown()) return 0;
+  // An uninitialized runtime can be retained deliberately by the loader.
+  if(host::owner)host::restore_model(host::owner);
   ss::SignalShutdown();
   if(host::worker.joinable()) host::worker.join();
   sodium::Status status{}; sodium::read(&status,sizeof(status));

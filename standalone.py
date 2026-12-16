@@ -22,10 +22,15 @@ for p in Path(".").glob("*.hpp"):
       status.desired.enabled ^= 1;
       sodium::submit(&status.desired,sizeof(status.desired));
     }""")
+  sub("    HMODULE module = LoadLibraryWSeh(symbols.nr_path.c_str(), &load_exception);",
+      "    bool exclusive_model = !GetModuleHandleW(symbols.nr_path.c_str());\n    HMODULE module = LoadLibraryWSeh(symbols.nr_path.c_str(), &load_exception);")
+  sub("        symbols.nr_module = module;", "        host::apply_model(module,symbols.nr_sha256,exclusive_model);\n        symbols.nr_module = module;")
+  sub("    FreeLibrary(unload);","    host::restore_model(unload);\n    FreeLibrary(unload);")
   sub("  ReadIniRawValues();","  // Host parses only the selected profile.")
 
   sub('  reinterpret_cast<QueueExecuteCommandListsFn>(\n      real_queue_execute_command_lists)(queue, count, command_lists);','  queue->ExecuteCommandLists(count, command_lists);')
  if p.name=="d3d11_bridge.hpp":
+  sub("stages::configuration.store(c.before ? 1u : 8u);","stages::configuration.store(host::passes.load() * (c.before ? 1u : 8u));")
   sub("  InstallQueueCompletionHooks(bridge.queue);","  queue_tracking_active = true;")
   sub("bridge.queue->ExecuteCommandLists(1, lists);","HookedQueueExecuteCommandLists(bridge.queue, 1, lists);")
  if p.name=="screenshot.hpp":

@@ -6,4 +6,4 @@ call "%ProgramFiles(x86)%\Microsoft Visual Studio\18\BuildTools\VC\Auxiliary\Bui
 cl /nologo /EHsc /std:c++20 /I.build\external\DLSS\include tests\standalone.cpp /Foout\smoke.obj /Feout\smoke.exe d3d11.lib || exit /b 1
 dumpbin /imports out\SodiumNR.dll > out\imports.txt
 findstr /i reshade out\imports.txt && exit /b 1
-out\smoke.exe
+out\smoke.exe %*

@@ -6,7 +6,7 @@
 #include <cstdio>
 #include <wrl/client.h>
 using Microsoft::WRL::ComPtr;
-int main(){
+int wmain(int argc,wchar_t** argv){
  ComPtr<ID3D11Device> d;
  ComPtr<ID3D11DeviceContext> c;
  assert(SUCCEEDED(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,0,nullptr,0,D3D11_SDK_VERSION,&d,nullptr,&c)));
@@ -18,6 +18,12 @@ int main(){
  std::filesystem::create_directories(path);
  auto ini=path/"source.ini";
  auto original=std::string("[RenoDX.DLSS5]\nNRDiagnostics=1\nNeuralUplift=0\nNRRuntimePath=missing.dll\nNRModelStyleSensitivity=1.2\nNRShotKey=118\nNRSleepMode=1\n[Other]\nNeuralUplift=1\n");
+ if(argc==2){
+  std::filesystem::path runtime(argv[1]);
+  assert(runtime.is_absolute() && std::filesystem::exists(runtime));
+  auto utf8=runtime.u8string();
+  original.replace(original.find("missing.dll"),11,(const char*)utf8.c_str());
+ }
  std::ofstream(ini)<<original;
  std::filesystem::remove(path/"SodiumNR.ini");
  for(int i=0;i<3;++i){
@@ -30,6 +36,7 @@ int main(){
  LOAD(Releasing,int,void*);
  LOAD(Evaluate,unsigned,void*,void*,void*,unsigned(*)(void*),void*);
  LOAD(Stop,int);
+ LOAD(ModelState,int);
  LOAD(GetApi,const sodium::Api*,unsigned);
  LOAD(BackgroundDelay,unsigned,unsigned,unsigned);
  assert(Start(c.Get(),path.c_str(),ini.c_str()));
@@ -39,25 +46,29 @@ int main(){
  assert(Probe());
  struct Row {char key[48];float value,stock,low,high;unsigned kind;};
  LOAD(SettingsV1,int,Row*,unsigned,unsigned);
- Row rows[39]{};
- assert(SettingsV1(nullptr,0,0)==39 && SettingsV1(rows,39,0)==39);
+ Row rows[102]{};
+ assert(SettingsV1(nullptr,0,0)==102 && SettingsV1(rows,102,0)==102);
  assert(!strcmp(rows[0].key,"NRIntensity"));
- if(i)assert(rows[0].value==.625f);
+ if(i)assert(rows[0].value==.625f && rows[39].value==3 && rows[71].value==(argc==2?1.2f:.5f));
  const float before=rows[0].value;
  rows[0].value=.25f;
  rows[38].value=2;
- assert(!SettingsV1(rows,39,1) && !SettingsV1(rows,38,1));
- assert(SettingsV1(rows,39,0)==39 && rows[0].value==before);
+ assert(!SettingsV1(rows,102,1) && !SettingsV1(rows,38,1));
+ assert(SettingsV1(rows,102,0)==102 && rows[0].value==before);
  for(auto& row:rows){
    assert(row.low<=row.stock && row.stock<=row.high);
    row.value=row.stock;
  }
  rows[0].value=.625f;
+ assert(!strcmp(rows[39].key,"NRPasses") && !strcmp(rows[71].key,"NRModelStyleSensitivity"));
+ rows[39].value=3;
+ rows[41].value=.75f;
+ rows[71].value=argc==2?1.2f:.5f;
  rows[10].value=1;
  rows[11].value=1.25f;
- assert(SettingsV1(rows,39,1)==39 && Frame());
- assert(SettingsV1(rows,39,0)==39 && rows[0].value==.625f &&
-        rows[10].value==1 && rows[11].value==1.25f);
+ assert(SettingsV1(rows,102,1)==102 && Frame());
+ assert(SettingsV1(rows,102,0)==102 && rows[0].value==.625f &&
+        rows[10].value==1 && rows[11].value==1.25f && rows[39].value==3 && rows[41].value==.75f && rows[71].value==(argc==2?1.2f:.5f));
  unsigned handle=10;
  renodx::addons::dlss5::bridge::OwnedParameters p;
  D3D11_TEXTURE2D_DESC desc{};
@@ -83,12 +94,27 @@ int main(){
   sodium::Status s{};
   assert(api->read(&s,sizeof(s)) && s.committed==s.requested && s.applied==cfg && !s.delivered);
  }
+ if(argc==2 && i>0){
+   printf("model state %d\n",ModelState());
+   // No guides were submitted so the loader may deliberately retain
+   // the uninitialized vendor module. A new owner must not edit it.
+   assert(ModelState()==-1);
+ }
+ if(argc==2 && i==0)assert(ModelState()==2);
  assert(n==4 && Releasing(&handle));
  assert(Stop() && Stop());
+ if(argc==2){
+   auto vendor=GetModuleHandleW(L"nvngx_dlssnr.dll");
+   if(vendor){
+     auto res=FindResourceW(vendor,L"WEIGHTS_HT",MAKEINTRESOURCEW(10));
+     auto bytes=(unsigned char*)LockResource(LoadResource(vendor,res));
+     assert(bytes && bytes[8291]==0x81 && bytes[8292]==0xad);
+   }
+ }
  auto read=[](auto file){std::ifstream f(file); return std::string(std::istreambuf_iterator<char>(f),{});};
  assert(read(ini)==original);
  auto saved=read(path/"SodiumNR.ini");
- assert(saved.find("NRModelStyleSensitivity=1.2")!=saved.npos &&
+ assert(saved.find(argc==2?"NRModelStyleSensitivity=1.200000":"NRModelStyleSensitivity=0.500000")!=saved.npos &&
         saved.find("NRScreenshotKey=118")!=saved.npos && saved.find("NRResolutionScale=0.750000")!=saved.npos);
  assert(!GetModuleHandleW(L"ReShade64.dll") && !GetModuleHandleW(L"ReShade.dll"));
  assert(FreeLibrary(m) && !GetModuleHandleW(L"SodiumNR.dll"));

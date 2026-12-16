@@ -31,6 +31,7 @@ int wmain(int argc,wchar_t** argv){
  #define LOAD(name,ret,...) auto name=(ret(*)(__VA_ARGS__))GetProcAddress(m,"SodiumNR_" #name); assert(name)
  LOAD(Start,int,void*,const wchar_t*,const wchar_t*);
  LOAD(Frame,int);
+ LOAD(BeginEvaluation,int);
  LOAD(Probe,int);
  LOAD(Created,int,void*,unsigned,void*);
  LOAD(Releasing,int,void*);
@@ -43,6 +44,7 @@ int wmain(int argc,wchar_t** argv){
  assert(!BackgroundDelay(1,0) && BackgroundDelay(1,0)>500);
  assert(!BackgroundDelay(0,0) && !BackgroundDelay(1,1) && BackgroundDelay(1,1)<=500);
  assert(!Start(c.Get(),path.c_str(),nullptr));
+ if(!i)assert(!BeginEvaluation());
  assert(Probe());
  struct Row {char key[48];float value,stock,low,high;unsigned kind;};
  LOAD(SettingsV1,int,Row*,unsigned,unsigned);
@@ -90,9 +92,11 @@ int wmain(int argc,wchar_t** argv){
   assert(Frame());
   sodium::Config cfg{j%2,j/2,j/2,.75f};
   assert(api->submit(&cfg,16));
+  if(j!=0)assert(BeginEvaluation());
   assert(Evaluate(c.Get(),&handle,&p,cb,&n)==1);
   sodium::Status s{};
   assert(api->read(&s,sizeof(s)) && s.committed==s.requested && s.applied==cfg && !s.delivered);
+  assert(BeginEvaluation()==int(cfg.enabled));
  }
  if(argc==2 && i>0){
    printf("model state %d\n",ModelState());

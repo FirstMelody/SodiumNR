@@ -19,7 +19,7 @@
 所有导出使用 SodiumNR_ 前缀、Windows x64 ABI。C# 适配器使用绝对路径加载，单实例。先在渲染线程调用 Start(immediateContext, profileDirectory, optionalSourceIni)。目录必须是单独可写的绝对路径。首次启动可从明确指定的 UTF-8 INI 的 [RenoDX.DLSS5] 读取，后续使用该目录的 SodiumNR.ini 中的 [SodiumNR]。仅导入可信配置，NRRuntimePath 会决定加载哪个 DLL。相对路径以独立目录为基准。配置按行解析 key=value，启动和正常停止时以临时文件替换自有 INI，日志写入 SodiumNR.log。同一执行位置支持 1 至 4 遍推理。v10 未识别键仅透传。没有后台监视配置文件。
 
 - Probe 可在首次评估前调用一次，分配私有 D3D12 桥、共享 FP16 纹理和围栏，验证互操作。它不加载模型。正式使用可跳过此探针。
-- 每个渲染帧开始调用 Frame 一次，驱动回收、计时和热键。NGX D3D11 创建 DLSS 成功后将同一 handle、feature、参数指针传给 Created。销毁前调用 Releasing。仅传入有效的 NGX C++ 参数对象。
+- 每个渲染帧开始调用 Frame 一次，或在游戏 DLSS 路径调用 BeginEvaluation 代替 Frame。后者返回 0 时直接执行一次原始评估，返回 1 时经过 Evaluate。两者均驱动回收、计时和热键。NGX D3D11 创建 DLSS 成功后将同一 handle、feature、参数指针传给 Created。销毁前调用 Releasing。仅传入有效的 NGX C++ 参数对象。
 - Evaluate(ctx, handle, parameters, original, data) 包裹真实评估。original 是返回 NGX 结果的同步非托管回调，参数为 data。回调必须使用传入的同一参数块执行原始评估，禁止绕回包装器、抛异常或重入生命周期。原始评估由此入口转发，宿主不要再调用一次。缺失资源、错误上下文和桥忙时保留原始调用。
 - Control(null, out status) 查询，Control(config, out status) 提交。沿用 v1 表，字段和能力参考 SODIUM.md。切换只在下一次评估或独立 Present 的边界应用。Committed 只说明已应用设置，实际工作检查 Delivered 和 Sample。模型键由独立批量接口管理。
 - Present(Surface) 是显式选择的最终呈现入口，同一帧不要再用 Evaluate 注入。传入渲染完成且可写的颜色纹理、同设备且同步的 Game/FG 引导和正确的运动缩放、尺寸、NGX 标志、重置位和倍率 1 至 8。Encoding 1 对应 SDR RGBA8/BGRA8，2 对应 PQ RGB10A2，3 对应 scRGB FP16。无匹配引导时传空，未交付时保留原图。宿主负责选择该入口，控制表 Before 只描述 NGX 顺序。

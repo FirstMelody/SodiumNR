@@ -336,7 +336,7 @@ API int SodiumNR_ModelState(){
     if(host::model[i].load()!=host::initial[i])return 3;
   return host::model_state;
 }
-API int SodiumNR_Frame() try {
+static int tick_frame(bool for_evaluation) try {
   std::lock_guard guard(host::lifecycle);
   if(!host::active) return 0;
   host::apply_controls();
@@ -344,8 +344,12 @@ API int SodiumNR_Frame() try {
   nr::last_present_steady_ns=nr::SteadyNowNs();
   nr::evaluates_since_present=0;
   nr::RunLifecycleTick(nr::SteadyNowNs(),true);
-  return 1;
+  // Preserve hotkeys and GPU retirement while off. Pending changes MUST
+  // enter Ngx11Evaluate, including the very first frame enabling NR.
+  return !for_evaluation || nr::enabled.load() || sodium::pending.load();
 } catch(...) {return 0;}
+API int SodiumNR_Frame(){return tick_frame(false);}
+API int SodiumNR_BeginEvaluation(){return tick_frame(true);}
 API int SodiumNR_Created(const NVSDK_NGX_Handle* h,unsigned feature,const NVSDK_NGX_Parameter* p) try {
   std::lock_guard guard(host::lifecycle);
   if(!host::active || !h || !p) return 0;

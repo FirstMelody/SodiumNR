@@ -32,7 +32,14 @@ PUSH_CONSTANTS(CodecConstants) {
   // legacy_encode's area-footprint switch.
   // Padding.y (dword 17): legacy_apply's smooth dark-gate switch (mode 2).
   float4 Padding;
+#ifndef RENODX_VULKAN
+  float4 padGrade0, padGrade1;
+  float4 ToneA, ToneB;
+  float2 ToneC;
+  uint PreMask, PostMask;
+#endif
 };
+#include "grade.hlsli"
 
 #include "codec_math.hlsli"
 

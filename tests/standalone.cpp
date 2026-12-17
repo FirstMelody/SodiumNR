@@ -51,12 +51,20 @@ int wmain(int argc,wchar_t** argv){
  assert(Probe());
  struct Row {char key[48];float value,stock,low,high;unsigned kind;};
  LOAD(SettingsV1,int,Row*,unsigned,unsigned);
- constexpr unsigned count=109;
+ constexpr unsigned count=146;
  Row rows[count]{};
  assert(SettingsV1(nullptr,0,0)==count && SettingsV1(rows,count,0)==count);
  assert(!strcmp(rows[107].key,"NRCodecMode") && rows[107].value==(i?5:2));
  assert(!strcmp(rows[108].key,"NRSourceEncoding") && rows[108].value==(i?4:0));
+ assert(SettingsV1(rows,109,0)==109 && SettingsV1(rows,107,0)==107 && SettingsV1(rows,102,0)==102);
+ assert(rows[6].high==2 && rows[48].high==2 && rows[58].high==2 && rows[68].high==2);
+ assert(!strcmp(rows[109].key,"NRMVecScaleX") && !strcmp(rows[110].key,"NRMVecScaleY"));
+ assert(!strcmp(rows[123].key,"NRLayerExposure") && !strcmp(rows[145].key,"NRModelArchetype"));
+ if(i)assert(rows[6].value==1.04f && rows[109].value==.746f && rows[110].value==-.8f && rows[123].value==.25f);
  if(codecs){
+   LOAD(PresentGame,int,void*,void*);
+   const auto log=path/"SodiumNR.log";
+   const auto offset=std::filesystem::file_size(log);
    unsigned handle=10;
    renodx::addons::dlss5::bridge::OwnedParameters p;
    D3D11_TEXTURE2D_DESC desc{};
@@ -93,26 +101,80 @@ int wmain(int argc,wchar_t** argv){
    auto api=GetApi(1);
    int failures=0;
    const std::pair<int,int> variants[]={{2,0},{4,0},{5,0},{5,4},{5,5},{5,1},{5,3},{2,0}};
-   for(unsigned before:{1u,0u}){
+   p.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width,512u);
+   p.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height,306u);
+   p.Set(NVSDK_NGX_Parameter_MV_Scale_Y,-384.f);
+   for(unsigned before:{1u,0u,2u}){
       sodium::Config cfg{1,before,1,1.f};assert(api->submit(&cfg,16));
       for(auto [mode,encoding]:variants){
 
+        rows[123].value=mode==5?.25f:0.f;
+        rows[124].value=float(encoding%2);
         rows[107].value=float(mode);
         rows[108].value=float(encoding);
         assert(SettingsV1(rows,count,1)==count);
         sodium::Status s{};api->read(&s,sizeof(s));auto previous=s.delivered;
         for(int k=0;k<16;k++){
+          fill(out.Get(),.5f);
           assert(BeginEvaluation());
           assert(Evaluate(c.Get(),&handle,&p,cb,&n)==1);
+          if(before==2){
+            PresentGame(nullptr,out.Get());
+            assert(!PresentGame(nullptr,out.Get()));
+          }
           c->Flush();Sleep(20);
           api->read(&s,sizeof(s));
           if(s.delivered>=previous+3)break;
         }
         printf("pre=%u mode=%d encoding=%d delivered=%llu skipped=%llu size=%ux%u removed=%x\n",before,mode,int(rows[108].value),s.delivered-previous,s.skipped,s.workW,s.workH,d->GetDeviceRemovedReason());fflush(stdout);
-        if(s.delivered<previous+3 || FAILED(d->GetDeviceRemovedReason()))++failures;
+        if(s.delivered<previous+3 || s.workW!=512 || s.workH!=306 || FAILED(d->GetDeviceRemovedReason()))++failures;
       }
    }
-   assert(Releasing(&handle));assert(Stop());assert(FreeLibrary(m));return failures;
+   // Check the actual FP16 surface, not just successful evaluation counts.
+   D3D11_TEXTURE2D_DESC readDesc{};out->GetDesc(&readDesc);
+   readDesc.Usage=D3D11_USAGE_STAGING;readDesc.BindFlags=0;readDesc.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+   ComPtr<ID3D11Texture2D> readback;
+   assert(SUCCEEDED(d->CreateTexture2D(&readDesc,nullptr,&readback)));
+   sodium::Config cfg{1,0,1,1.f};assert(api->submit(&cfg,16));
+   rows[107].value=5;rows[108].value=2;
+   for(int stage=0;stage<2;stage++){
+      rows[124].value=float(stage);
+      unsigned red[2]{};
+      for(int j=0;j<2;j++){
+        rows[123].value=j?1.f:-1.f;
+        assert(SettingsV1(rows,count,1)==count);
+        sodium::Status s{};api->read(&s,sizeof(s));auto previous=s.delivered;
+        for(int k=0;k<16 && s.delivered<previous+3;k++){
+          fill(out.Get(),.5f);
+          assert(BeginEvaluation() && Evaluate(c.Get(),&handle,&p,cb,&n)==1);
+          c->Flush();Sleep(20);api->read(&s,sizeof(s));
+        }
+        assert(s.delivered>=previous+3);
+        c->CopyResource(readback.Get(),out.Get());
+        D3D11_MAPPED_SUBRESOURCE map{};
+        assert(SUCCEEDED(c->Map(readback.Get(),0,D3D11_MAP_READ,0,&map)));
+        auto pixel=(unsigned short*)((char*)map.pData+192*map.RowPitch+320*8);
+        red[j]=pixel[0];assert(pixel[3]==0x3c00);
+        c->Unmap(readback.Get(),0);
+      }
+      printf("grade stage=%d FP16 red=%04x/%04x\n",stage,red[0],red[1]);
+      if(red[0]>=red[1] || red[1]>=0x7c00)++failures;
+   }
+   for(float scale:{1.f,512.f,.746f}){
+      p.Set(NVSDK_NGX_Parameter_MV_Scale_X,scale);
+      p.Set(NVSDK_NGX_Parameter_MV_Scale_Y,scale==512.f?-306.f:-1.f);
+      assert(BeginEvaluation() && Evaluate(c.Get(),&handle,&p,cb,&n)==1);
+      c->Flush();Sleep(25);
+   }
+   assert(Releasing(&handle));assert(Stop());assert(FreeLibrary(m));
+   std::ifstream capture(log,std::ios::binary);
+   capture.seekg(offset);
+   std::string trace(std::istreambuf_iterator<char>(capture),{});
+   for(auto expected:{"window=512x306 of 640x384 scale=512,-306 (display->render)",
+                      "scale=1,-1 (game)","scale=512,-306 (game)","scale=0.746,-1 (game)"}){
+     if(trace.find(expected)==std::string::npos){printf("Missing guide %s\n",expected);++failures;}
+   }
+   return failures;
  }
  assert(!strcmp(rows[2].key,"NRStyle") && rows[2].stock==1 && rows[2].value==(i==0?1:i==1?0:2));
  assert(!strcmp(rows[45].key,"NRPass2Style") && rows[45].stock==0);
@@ -131,6 +193,9 @@ int wmain(int argc,wchar_t** argv){
    assert(row.low<=row.stock && row.stock<=row.high);
    row.value=row.stock;
  }
+ rows[6].value=1.04f;
+ rows[109].value=.746f;rows[110].value=-.8f;
+ rows[123].value=.25f;
  rows[0].value=.625f;
  assert(!strcmp(rows[39].key,"NRPasses") && !strcmp(rows[71].key,"NRModelStyleSensitivity"));
  rows[39].value=3;

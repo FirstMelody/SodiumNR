@@ -31,13 +31,20 @@ struct Legacy {
   int (*set)(const Value*,U);
 };
 static_assert(sizeof(Status)==112 && sizeof(Api)==24 && sizeof(Legacy)==32);
+#ifdef SODIUM_STANDALONE
+inline constexpr U maxOrder=2;
+inline constexpr float minScale=.33f;
+#else
+inline constexpr U maxOrder=1;
+inline constexpr float minScale=.5f;
+#endif
 inline constexpr Info fields[] = {
-  {"NeuralUplift",0,1,2}, {"NRHookPoint",0,1,1},
-  {"NRFollowInputRes",0,1,2}, {"NRResolutionScale",.5f,1,0}
+  {"NeuralUplift",0,1,2}, {"NRHookPoint",0,float(maxOrder),1},
+  {"NRFollowInputRes",0,1,2}, {"NRResolutionScale",minScale,1,0}
 };
 inline std::mutex gate;
-enum Capability : U { Toggle=1, Order=2, Resolution=4, Dimensions=8, GpuTiming=16 };
-inline constexpr U capabilities = Toggle|Order|Resolution|Dimensions|GpuTiming;
+enum Capability : U { Toggle=1, Order=2, Resolution=4, Dimensions=8, GpuTiming=16, ExtendedOrder=32 };
+inline constexpr U capabilities = Toggle|Order|Resolution|Dimensions|GpuTiming|(maxOrder==2?U(ExtendedOrder):0u);
 inline Status state{sizeof(Status),1,capabilities};
 inline std::atomic_bool pending{};
 inline std::atomic_uint64_t epoch{};
@@ -63,8 +70,8 @@ inline int read(Status* out,U size) {
   return 1;
 }
 inline int queue(Config c) { // gate held
-  if (!state.running || c.enabled>1 || c.before>1 || c.follow>1 ||
-      !(c.scale>=.5f && c.scale<=1.f)) return 0;
+  if (!state.running || c.enabled>1 || c.before>maxOrder || c.follow>1 ||
+      !(c.scale>=minScale && c.scale<=1.f)) return 0;
   if (c!=state.desired) { state.desired=c; ++state.requested; pending=true; }
   return 1;
 }

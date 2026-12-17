@@ -23,5 +23,5 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
   if (Encoding == 5u || Encoding == 6u)
     linear_rgb = sign(linear_rgb) * pow(abs(linear_rgb), Encoding == 5u ? 2.2 : 2.4);
   if (Encoding == 4u) linear_rgb = Bt2020ToBt709(linear_rgb);
-  Output[pixel] = float4(linear_rgb, source.a);
+  Output[pixel] = float4(Grade(linear_rgb,PreMask), source.a);
 }

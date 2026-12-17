@@ -85,5 +85,6 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
   // HDR where the game writes alpha 0) makes the runtime emit an empty/black
   // neural output.  The real output alpha is restored from OutputOriginal in
   // the decode stage, so forcing 1.0 here is safe for every HDR mode.
+  if (PreMask) proxy=SrgbEncode(Grade(SrgbDecode(proxy),PreMask));
   Output[pixel] = float4(proxy, 1.0);
 }

@@ -12,9 +12,19 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
     float4 nativeSample = OutputOriginal.Load(int3(pixel,0));
     float3 before = Proxy.Load(int3(pixel,0)).rgb;
     float3 after = Original.Load(int3(pixel,0)).rgb;
-    if (all(before == after) || !all(isfinite(before)) || !all(isfinite(after))) {
+    after=Grade(after,PostMask);
+    if ((!PreMask && all(before == after)) || !all(isfinite(before)) || !all(isfinite(after))) {
       Output[VK_OUTPUT_PIXEL(pixel)] = nativeSample;
       return;
+    }
+    // Pre-grading already changed work0. Recover the original linear
+    // reference for the source-preserving delta only when needed.
+    if (PreMask) {
+      before=nativeSample.rgb;
+      if (Encoding==2 || Encoding==4) before=PQToLinear(before);
+      if (Encoding==4) before=Bt2020ToBt709(before);
+      if (Encoding==3) before=SrgbDecodeExtended(before);
+      if (Encoding==5 || Encoding==6) before=sign(before)*pow(abs(before),Encoding==5?2.2:2.4);
     }
     float3 delta = after-before;
     float3 src = nativeSample.rgb;
@@ -83,6 +93,7 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
       if (Encoding != 4u) result = max(result, 0.0);
     }
   }
+  result=Grade(result,PostMask);
   if (Encoding == 4u) result = Bt709ToBt2020(result);
   if (Encoding == 2u || Encoding == 4u) {
     Output[VK_OUTPUT_PIXEL(pixel)] = float4(LinearToPQ(max(result, 0.0)), value.a);

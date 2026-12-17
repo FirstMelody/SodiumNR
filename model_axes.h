@@ -37,7 +37,7 @@ inline std::vector<Edit> plan(Bytes data,const Values& c,const Directions* dirs)
   std::vector<Edit> edits;
   if(c==stock())return edits;
   for(unsigned i=0;i<count;i++)
-    if(!(c[i]>=(i<25?0.f:-2.f) && c[i]<=2.f))throw std::runtime_error("axis range");
+    if(!(c[i]>=-1024.f && c[i]<=1024.f))throw std::runtime_error("axis range");
   if(data.size()!=147695410 || read<uint64_t>(data,0)!=data.size())throw std::runtime_error("size");
   std::map<std::string,Bytes> layers;
   for(size_t p=8;p<data.size();){

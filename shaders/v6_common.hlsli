@@ -63,7 +63,14 @@ PUSH_CONSTANTS(CodecConstants) {
   // Dword 25: 2 tapers the commit's dark restore before its cutoff; 0/1
   // retain the hard gate. The root/push-constant allocation stays 112 B.
   uint DarkGateMode;
+#ifndef RENODX_VULKAN
+  float2 padGrade;
+  float4 ToneA, ToneB;
+  float2 ToneC;
+  uint PreMask, PostMask;
+#endif
 };
+#include "grade.hlsli"
 
 // Display proxy curve (the Curve == 1 branch of v6_encode) as a function of
 // the max channel m in proxy units: f = shoulder(toe(m)).  The encode scales

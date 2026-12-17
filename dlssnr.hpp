@@ -5142,7 +5142,7 @@ inline bool EnsureCodecRootSignature(ID3D12Device* device) {
   // layer checks a shader's declared cbuffer size against exactly this.  The
   // legacy shaders declare 80 B and never read past dword 19; dwords 24..27
   // are the v6-only style highlight guard plus alignment pad.
-  root_parameters[2].Constants.Num32BitValues = 28;
+  root_parameters[2].Constants.Num32BitValues = 40;
   root_parameters[2].Constants.ShaderRegister = 0;
 
   D3D12_ROOT_SIGNATURE_DESC root_desc{};
@@ -7266,6 +7266,20 @@ inline void LogFrameContract(
   Log(reshade::log::level::info, message.str());
 }
 
+// Dwords 28..39 are shared across the HDR and SDR paths. Upload only
+// at the two boundaries, never once per intermediate inference pass.
+inline void BindGrade(ID3D12GraphicsCommandList* list,bool before,bool after) {
+  struct { float v[10]; unsigned pre,post; } g{};
+#ifdef SODIUM_STANDALONE
+  for(unsigned i=0;i<10;++i) {
+    g.v[i]=host::grade[i].load();
+    if(g.v[i]==0)continue;
+    if(host::gradeStage[i]){if(after)g.post|=1u<<i;}
+    else if(before)g.pre|=1u<<i;
+  }
+#endif
+  list->SetComputeRoot32BitConstants(2,12,&g,28);
+}
 inline void BindCodec(
     ID3D12GraphicsCommandList* command_list,
     const FinalResources& resources,
@@ -7480,6 +7494,9 @@ inline void BindCodecV6(
       proxy_width, proxy_height, neural_width, neural_height, divisor, pedestal_cap,
       transfer_strength, color_strength, encoding, dark_gate, chroma_clamp_stops);
   command_list->SetComputeRoot32BitConstants(2, 28, &constants, 0);
+  if(pipeline==codec_pipeline.linearize)BindGrade(command_list,true,false);
+  if(pipeline==codec_pipeline.commit || pipeline==codec_pipeline.commit_exposure)
+    BindGrade(command_list,true,true);
 }
 
 // A write-once view ring (feed v2's exposure sets, the look's motion views):
@@ -7977,9 +7994,6 @@ inline uint32_t LookSurfacesWanted(
 struct LookChain {
   look::Settings settings;
   uint32_t wanted = 0;  // LookSurfacesWanted
-  // The game's own motion-vector scale for this frame (before the NR
-  // working-grid factor and the user multiplier).
-  float motion_scale[2] = {1.f, 1.f};
 };
 
 // Where a pass's resolve reads P and N: its SRV set and their extents.
@@ -8192,10 +8206,10 @@ inline LookRoute RunLookStage(
         const uint32_t grid_width = frame.motion_width;
         const uint32_t grid_height = frame.motion_height;
         look_frame.motion = grid_width != 0 && grid_height != 0;
-        look_frame.motion_scale[0] = chain.motion_scale[0]
+        look_frame.motion_scale[0] = frame.motion_scale_x
             * motion_scale_x_multiplier.load()
             * static_cast<float>(res.input_width) / static_cast<float>(grid_width);
-        look_frame.motion_scale[1] = chain.motion_scale[1]
+        look_frame.motion_scale[1] = frame.motion_scale_y
             * motion_scale_y_multiplier.load()
             * static_cast<float>(res.input_height) / static_cast<float>(grid_height);
         look_frame.motion_base[0] = frame.motion_x;
@@ -8326,7 +8340,7 @@ inline MotionWindow ResolveMotionWindow(
 // became the render width, 853x every vector at 1280x720 Quality.  A present
 // value NR cannot use (0, NaN, Inf) also reads as 1, counted separately;
 // a negative one is a valid flipped axis and passes.
-enum class MotionScaleSource : uint8_t { kGame, kAbsent, kInvalid };
+enum class MotionScaleSource : uint8_t { kGame, kAbsent, kInvalid, kRender };
 
 inline MotionScaleSource ResolveMotionScale(FeatureState* current) {
   MotionScaleSource source = MotionScaleSource::kGame;
@@ -8347,6 +8361,29 @@ inline MotionScaleSource ResolveMotionScale(FeatureState* current) {
     guide_mv_scale_invalid_frames.fetch_add(1, std::memory_order_relaxed);
   }
   return source;
+}
+
+inline void FitGuideScale(EvaluationContract& frame,const FeatureState& current,
+                          const FeatureState& feature,const MotionWindow& motion_window,
+                          MotionScaleSource& source) {
+#ifdef SODIUM_STANDALONE
+  // These scales are in guide pixels, independent of the NR working grid.
+  // Never reinterpret unit, custom, high-res or already corrected scales.
+  if ((frame.create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVLowRes) &&
+      frame.motion_width && frame.motion_height && !motion_window.outside &&
+      current.has_motion_scale_x && current.has_motion_scale_y) {
+    const auto dw = current.declared_output_width ? current.declared_output_width : feature.declared_output_width;
+    const auto dh = current.declared_output_height ? current.declared_output_height : feature.declared_output_height;
+    if (dw >= frame.motion_width && dh >= frame.motion_height &&
+        (dw > frame.motion_width || dh > frame.motion_height) &&
+        std::abs(std::abs(frame.motion_scale_x)-float(dw)) < .5f &&
+        std::abs(std::abs(frame.motion_scale_y)-float(dh)) < .5f) {
+      source = MotionScaleSource::kRender;
+      frame.motion_scale_x = std::copysign(float(frame.motion_width),frame.motion_scale_x);
+      frame.motion_scale_y = std::copysign(float(frame.motion_height),frame.motion_scale_y);
+    }
+  }
+#endif
 }
 
 // The DLSS output rectangle inside the game's output resource (after path).
@@ -8437,7 +8474,8 @@ inline void ReportGuideContract(
           << (window.outside ? " (outside resource)" : "")
           << " scale=" << frame.motion_scale_x << ','
           << frame.motion_scale_y << " ("
-          << (scale_source == MotionScaleSource::kGame     ? "game"
+          << (scale_source == MotionScaleSource::kRender ? "display->render"
+              : scale_source == MotionScaleSource::kGame     ? "game"
               : scale_source == MotionScaleSource::kAbsent ? "absent->1"
                                                            : "invalid->1")
           << ") depth_base=" << frame.depth_x << ',' << frame.depth_y
@@ -9112,7 +9150,7 @@ inline bool ProcessInline(
     current.depth_x = feature.depth_x;
     current.depth_y = feature.depth_y;
   }
-  const MotionScaleSource scale_source = ResolveMotionScale(&current);
+  MotionScaleSource scale_source = ResolveMotionScale(&current);
   // The DLSS output rect (rc11, DATA-03).  DLSS writes OutWidth x OutHeight
   // (the create contract; an evaluate block may repeat it) at
   // Output_Subrect_Base when the feature was created with
@@ -9341,7 +9379,6 @@ inline bool ProcessInline(
   // requires the game's motion vectors (above), which reproject the edit.
   LookChain look_chain{
       .settings = LookSettingsSnapshot(true),
-      .motion_scale = {current.motion_scale_x, current.motion_scale_y},
   };
   if (codec_ok) {
     look_chain.wanted = LookSurfacesWanted(
@@ -9508,6 +9545,7 @@ inline bool ProcessInline(
   frame.motion_height = motion_window.height;
   frame.motion_scale_x = current.motion_scale_x;
   frame.motion_scale_y = current.motion_scale_y;
+  FitGuideScale(frame,current,feature,motion_window,scale_source);
   frame.jitter_x = current.jitter_x;
   frame.jitter_y = current.jitter_y;
   frame.has_jitter = current.has_jitter;
@@ -9850,6 +9888,7 @@ inline bool ProcessInline(
           frame_diffuse_white,
           pass_transfer,
           pass_color);
+      BindGrade(command_list,pass==0,false);
       if (look_chain.settings.upsample == look::kUpsampleAreaInput
           && (look_chain.wanted & res.look_surfaces & kLookSurfaceTransport) != 0) {
         command_list->SetComputeRoot32BitConstants(2, 1, &kAreaEncode, 16);
@@ -10025,6 +10064,7 @@ inline bool ProcessInline(
           frame_diffuse_white,
           pass_transfer,
           pass_color);
+      BindGrade(command_list,pass==0,pass+1==requested_stack);
     }
     command_list->Dispatch((width + 15) / 16, (height + 15) / 16, 1);
     UavBarrier(command_list, write_surface);
@@ -10532,9 +10572,9 @@ inline bool ProcessInlinePreSR(
     }
     return false;
   }
-  const uint32_t width = static_cast<uint32_t>(std::min<UINT64>(
+  uint32_t width = static_cast<uint32_t>(std::min<UINT64>(
       std::min<UINT64>(motion_desc.Width, depth_desc.Width), color_w));
-  const uint32_t height = static_cast<uint32_t>(std::min<UINT64>(
+  uint32_t height = static_cast<uint32_t>(std::min<UINT64>(
       std::min<UINT64>(motion_desc.Height, depth_desc.Height), color_h));
   if (width != color_w || height != color_h) {
     static std::atomic<bool> logged_region_clamp{false};
@@ -10595,7 +10635,19 @@ inline bool ProcessInlinePreSR(
     current.depth_x = feature.depth_x;
     current.depth_y = feature.depth_y;
   }
-  const MotionScaleSource scale_source = ResolveMotionScale(&current);
+  MotionScaleSource scale_source = ResolveMotionScale(&current);
+#ifdef SODIUM_STANDALONE
+  // FFXIV keeps display-sized allocations. Only the top-left render
+  // rectangle is valid on this frame. Keep the redirected twin full-sized.
+  if (shared_color && current.input_width && current.input_height &&
+      current.input_width <= width && current.input_height <= height &&
+      current.input_width * 8u >= width && current.input_height * 8u >= height &&
+      !GetUInt(game_parameters,NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_X) &&
+      !GetUInt(game_parameters,NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_Y)) {
+    width = current.input_width;
+    height = current.input_height;
+  }
+#endif
   if (!SupportsCodecFormat(
           device, CodecViewFormat(ConcreteResourceFormat(color_desc.Format)))) {
     static std::atomic<bool> logged_color_format{false};
@@ -10719,7 +10771,6 @@ inline bool ProcessInlinePreSR(
   // DLSS alone).
   LookChain look_chain{
       .settings = LookSettingsSnapshot(false),
-      .motion_scale = {current.motion_scale_x, current.motion_scale_y},
   };
   if (codec_ok) {
     look_chain.wanted = LookSurfacesWanted(
@@ -10804,9 +10855,8 @@ inline bool ProcessInlinePreSR(
   frame.depth = depth;
   // The guides stay at the game's render resolution even when the NR
   // working grid is reduced: SetEvaluationParameters describes the color
-  // subrect at the working dims and the guide subrects at the full surface,
-  // and the game's MVecScale is corrected by the applied fraction (same
-  // guide/color arrangement as the after path).
+  // subrect at the working dims and the guide subrects in render pixels.
+  // Only the look stabilizer needs an additional NR grid conversion.
   frame.input_width = width;
   frame.input_height = height;
   frame.output_width = width;
@@ -10831,6 +10881,7 @@ inline bool ProcessInlinePreSR(
   frame.motion_height = motion_window.height;
   frame.motion_scale_x = current.motion_scale_x;
   frame.motion_scale_y = current.motion_scale_y;
+  FitGuideScale(frame,current,feature,motion_window,scale_source);
   frame.jitter_x = current.jitter_x;
   frame.jitter_y = current.jitter_y;
   frame.has_jitter = current.has_jitter;
@@ -11160,6 +11211,7 @@ inline bool ProcessInlinePreSR(
           frame_diffuse_white,
           pass_transfer,
           pass_color);
+      BindGrade(command_list,pass==0,false);
       if (look_chain.settings.upsample == look::kUpsampleAreaInput
           && (look_chain.wanted & res.look_surfaces & kLookSurfaceTransport) != 0) {
         command_list->SetComputeRoot32BitConstants(2, 1, &kAreaEncode, 16);
@@ -11302,6 +11354,7 @@ inline bool ProcessInlinePreSR(
           frame_diffuse_white,
           pass_transfer,
           pass_color);
+      BindGrade(command_list,pass==0,pass+1==requested_stack);
     }
     command_list->Dispatch((width + 15) / 16, (height + 15) / 16, 1);
     UavBarrier(command_list, write_surface);
@@ -22955,7 +23008,7 @@ inline void LoadConfiguration() {
         steering.structure, defaults::kLocalStructure, 0.f, 2.f,
         kSetPassStructure[pass - 1].key);
     pass_skin_structure[pass - 1] = SanitizeFloatKey(
-        steering.skin, defaults::kSkinStructure, -1.f, 1.f, kSetPassSkin[pass - 1].key);
+        steering.skin, defaults::kSkinStructure, -1.f, 2.f, kSetPassSkin[pass - 1].key);
     pass_auto_mask[pass - 1] = steering.auto_mask;
     pass_ui_correction[pass - 1] = steering.ui_correction;
   }
@@ -23061,7 +23114,7 @@ inline void LoadConfiguration() {
       saved_local_structure, defaults::kLocalStructure, 0.f, 2.f,
       "NRLocalStructure");
   skin_structure_strength = SanitizeFloatKey(
-      saved_skin_structure, defaults::kSkinStructure, -1.f, 1.f,
+      saved_skin_structure, defaults::kSkinStructure, -1.f, 2.f,
       "NRSkinStructure");
   skin_independent = saved_skin_independent;
   use_auto_mask = saved_auto_mask;

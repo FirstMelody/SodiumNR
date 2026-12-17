@@ -66,6 +66,10 @@ void load(fs::path file,std::string section) {
 #include "model_axes.h"
 namespace host {
 std::atomic_uint32_t passes{1};
+std::atomic<float> grade[10]{},axisMin{-2.f},axisMax{2.f};
+std::atomic_uint32_t gradeStage[10]{},archetype{1};
+uint64_t freshCapture=0;
+void loadExtras();
 std::atomic<float> model[axes::count]{};
 axes::Values initial=axes::stock();
 axes::Directions directions{};
@@ -76,7 +80,7 @@ void load_model(){
   for(unsigned i=0;i<axes::count;i++){
     auto name=std::string("NRModel")+axes::names[i];
     float value=initial[i];
-    if(get(nullptr,nullptr,name.c_str(),value) && value>=(i<25?0.f:-2.f) && value<=2.f)
+    if(get(nullptr,nullptr,name.c_str(),value) && value>=-1024.f && value<=1024.f)
       initial[i]=value;
     model[i]=initial[i];
   }
@@ -115,9 +119,9 @@ void configure(sodium::Config c) {
   profile["NRFollowInputRes"]=std::to_string(c.follow);
   profile["NRResolutionScale"]=std::to_string(c.scale);
   auto n=profile["NRPasses"];
-  profile["NRRenderPasses"]=c.before?n:"0";
+  profile["NRRenderPasses"]=c.before==1?n:"0";
   profile["NRUpscaledPasses"]=c.before?"0":n;
-  profile["NRPresentPasses"]="0";
+  profile["NRPresentPasses"]=c.before==2?n:"0";
 }
 }
 #define API extern "C" __declspec(dllexport)
@@ -168,6 +172,8 @@ API int SodiumNR_Start(ID3D11DeviceContext* ctx,const wchar_t* folder,const wcha
   // Generic v10 stores one transfer mode. Older stage-based profiles may
   // have an explicit scene override. The UI edits the active game path.
   nr::LoadConfiguration();
+  loadExtras();
+  freshCapture=0;
   if(!profile.contains("NRSceneTransferMode"))nr::scene_transfer_mode=nr::transfer_mode.load();
   nr::stack_passes=passes.load();
   nr::d3d11_present_seen=true;
@@ -175,9 +181,13 @@ API int SodiumNR_Start(ID3D11DeviceContext* ctx,const wchar_t* folder,const wcha
   sodium::Status init{};
   sodium::read(&init,sizeof(init));
   auto c=init.desired;
-  c.scale=std::clamp(c.scale,.5f,1.f);
+  unsigned point=c.before;
+  if(get(nullptr,nullptr,"NRHookPoint",point) && point<=2)c.before=point;
+  else if(st::Snapshot().Count(st::Point::Present))c.before=2;
+  nr::hook_point=c.before;
+  c.scale=std::clamp(c.scale,sodium::minScale,1.f);
   configure(c);
-  st::configuration=passes.load()*(c.before?1u:8u);
+  st::configuration=passes.load()*(c.before==2?64u:c.before?1u:8u);
   nr::nr_resolution_scale=c.scale;
   sodium::start(c);
 
@@ -237,10 +247,34 @@ constexpr nr::Setting modelSettings[]={
  {"NRModelLumaDirection",&model[29],0.f,nr::SettingEffect::kNone},
  {"NRModelNoiseDirection",&model[30],0.f,nr::SettingEffect::kNone},
 };
+constexpr Setting grade0{"NRLayerExposure",&grade[0],0.f,SettingEffect::kHistory};
+constexpr Setting stage0{"NRLayerExposureStage",&gradeStage[0],1u,SettingEffect::kHistory};
+constexpr Setting grade1{"NRLayerTemperature",&grade[1],0.f,SettingEffect::kHistory};
+constexpr Setting stage1{"NRLayerTemperatureStage",&gradeStage[1],1u,SettingEffect::kHistory};
+constexpr Setting grade2{"NRLayerTint",&grade[2],0.f,SettingEffect::kHistory};
+constexpr Setting stage2{"NRLayerTintStage",&gradeStage[2],1u,SettingEffect::kHistory};
+constexpr Setting grade3{"NRLayerContrast",&grade[3],0.f,SettingEffect::kHistory};
+constexpr Setting stage3{"NRLayerContrastStage",&gradeStage[3],1u,SettingEffect::kHistory};
+constexpr Setting grade4{"NRLayerHighlights",&grade[4],0.f,SettingEffect::kHistory};
+constexpr Setting stage4{"NRLayerHighlightsStage",&gradeStage[4],1u,SettingEffect::kHistory};
+constexpr Setting grade5{"NRLayerShadows",&grade[5],0.f,SettingEffect::kHistory};
+constexpr Setting stage5{"NRLayerShadowsStage",&gradeStage[5],1u,SettingEffect::kHistory};
+constexpr Setting grade6{"NRLayerWhites",&grade[6],0.f,SettingEffect::kHistory};
+constexpr Setting stage6{"NRLayerWhitesStage",&gradeStage[6],1u,SettingEffect::kHistory};
+constexpr Setting grade7{"NRLayerBlacks",&grade[7],0.f,SettingEffect::kHistory};
+constexpr Setting stage7{"NRLayerBlacksStage",&gradeStage[7],1u,SettingEffect::kHistory};
+constexpr Setting grade8{"NRLayerVibrance",&grade[8],0.f,SettingEffect::kHistory};
+constexpr Setting stage8{"NRLayerVibranceStage",&gradeStage[8],1u,SettingEffect::kHistory};
+constexpr Setting grade9{"NRLayerSaturation",&grade[9],0.f,SettingEffect::kHistory};
+constexpr Setting stage9{"NRLayerSaturationStage",&gradeStage[9],1u,SettingEffect::kHistory};
+constexpr Setting modelLow{"NRModelSliderMin",&axisMin,-2.f,SettingEffect::kNone};
+constexpr Setting modelHigh{"NRModelSliderMax",&axisMax,2.f,SettingEffect::kNone};
+constexpr Setting slot{"NRModelArchetype",&archetype,1u,SettingEffect::kNone};
+constexpr Setting whiteSource{"NRPresentWhiteSource",&present_white_source,defaults::kPresentWhiteSource,SettingEffect::kHistory};
 constexpr Range controls[]={
  {kSetIntensity,0,2},{kSetPreset,0,3},{kSetStyle,0,2},
  {kSetLocalTone,0,2},{kSetLocalStructure,0,2},{kSetSkinIndependent},
- {kSetSkinStructure,-1,1},{kSetAutoMask},{kSetUiCorrection},{kSetDetailStability,0,2},
+ {kSetSkinStructure,-1,2},{kSetAutoMask},{kSetUiCorrection},{kSetDetailStability,0,2},
  {kSetLookMode},{kSetLookStrength,0,2},{kSetLookBrighten,0,2},{kSetLookDarken,0,2},
  {kSetLookColour,0,2},{kSetLookHue,0,2},{kSetLookTone,0,2},{kSetLookShadows,0,2},
  {kSetLookMidtones,0,2},{kSetLookHighlights,0,2},{kSetLookDetail,0,2},
@@ -253,50 +287,74 @@ constexpr Range controls[]={
  {passSetting,1,4},{kSetChainedHistory},
  {kSetPassIntensity[0],0,2},{kSetPassTransfer[0]},{kSetPassColor[0]},{kSetPassFollow[0]},
  {kSetPassStyle[0],0,2},{kSetPassLocalTone[0],0,2},{kSetPassStructure[0],0,2},
- {kSetPassSkin[0],-1,1},{kSetPassAutoMask[0]},{kSetPassUiCorrection[0]},
+ {kSetPassSkin[0],-1,2},{kSetPassAutoMask[0]},{kSetPassUiCorrection[0]},
  {kSetPassIntensity[1],0,2},{kSetPassTransfer[1]},{kSetPassColor[1]},{kSetPassFollow[1]},
  {kSetPassStyle[1],0,2},{kSetPassLocalTone[1],0,2},{kSetPassStructure[1],0,2},
- {kSetPassSkin[1],-1,1},{kSetPassAutoMask[1]},{kSetPassUiCorrection[1]},
+ {kSetPassSkin[1],-1,2},{kSetPassAutoMask[1]},{kSetPassUiCorrection[1]},
  {kSetPassIntensity[2],0,2},{kSetPassTransfer[2]},{kSetPassColor[2]},{kSetPassFollow[2]},
  {kSetPassStyle[2],0,2},{kSetPassLocalTone[2],0,2},{kSetPassStructure[2],0,2},
- {kSetPassSkin[2],-1,1},{kSetPassAutoMask[2]},{kSetPassUiCorrection[2]},
- {modelSettings[0],0,2},
- {modelSettings[1],0,2},
- {modelSettings[2],0,2},
- {modelSettings[3],0,2},
- {modelSettings[4],0,2},
- {modelSettings[5],0,2},
- {modelSettings[6],0,2},
- {modelSettings[7],0,2},
- {modelSettings[8],0,2},
- {modelSettings[9],0,2},
- {modelSettings[10],0,2},
- {modelSettings[11],0,2},
- {modelSettings[12],0,2},
- {modelSettings[13],0,2},
- {modelSettings[14],0,2},
- {modelSettings[15],0,2},
- {modelSettings[16],0,2},
- {modelSettings[17],0,2},
- {modelSettings[18],0,2},
- {modelSettings[19],0,2},
- {modelSettings[20],0,2},
- {modelSettings[21],0,2},
- {modelSettings[22],0,2},
- {modelSettings[23],0,2},
- {modelSettings[24],0,2},
- {modelSettings[25],-2,2},
- {modelSettings[26],-2,2},
- {modelSettings[27],-2,2},
- {modelSettings[28],-2,2},
- {modelSettings[29],-2,2},
- {modelSettings[30],-2,2},
+ {kSetPassSkin[2],-1,2},{kSetPassAutoMask[2]},{kSetPassUiCorrection[2]},
+ {modelSettings[0],-1024,1024},
+ {modelSettings[1],-1024,1024},
+ {modelSettings[2],-1024,1024},
+ {modelSettings[3],-1024,1024},
+ {modelSettings[4],-1024,1024},
+ {modelSettings[5],-1024,1024},
+ {modelSettings[6],-1024,1024},
+ {modelSettings[7],-1024,1024},
+ {modelSettings[8],-1024,1024},
+ {modelSettings[9],-1024,1024},
+ {modelSettings[10],-1024,1024},
+ {modelSettings[11],-1024,1024},
+ {modelSettings[12],-1024,1024},
+ {modelSettings[13],-1024,1024},
+ {modelSettings[14],-1024,1024},
+ {modelSettings[15],-1024,1024},
+ {modelSettings[16],-1024,1024},
+ {modelSettings[17],-1024,1024},
+ {modelSettings[18],-1024,1024},
+ {modelSettings[19],-1024,1024},
+ {modelSettings[20],-1024,1024},
+ {modelSettings[21],-1024,1024},
+ {modelSettings[22],-1024,1024},
+ {modelSettings[23],-1024,1024},
+ {modelSettings[24],-1024,1024},
+ {modelSettings[25],-1024,1024},
+ {modelSettings[26],-1024,1024},
+ {modelSettings[27],-1024,1024},
+ {modelSettings[28],-1024,1024},
+ {modelSettings[29],-1024,1024},
+ {modelSettings[30],-1024,1024},
  // Append to preserve the v1 prefix for older hosts.
  {sdrRestore,0,3},{kSetDisplayPedestal,0,3},{kSetPqCalibration,.005f,16.f},
  {kSetDiffuseWhite,80,1000},{kSetPaperWhiteScale,.005f,16.f},
  {kSetCodecMode,0,5},{kSetSourceEncoding,0,5},
-
+ {kSetMvecScaleX,-2,2},{kSetMvecScaleY,-2,2},{kSetDepthMode,0,2},
+ {kSetFeedMode,0,2},{kSetNormGovernor,0,2},{kSetNormAttack,.1f,64},
+ {kSetNormRelease,.05f,16},{kSetNormSlew,0,.5f},{kSetNormCutAware},
+ {kSetLinearUnitNits,0,10000},{kSetProxyAnchor,.5f,32},
+ {kSetPresentWhite,0,10000},{whiteSource,0,2},{kSetPresentUiCorrection},
+ {grade0,-5,5},{stage0},
+ {grade1,-1,1},{stage1},
+ {grade2,-1,1},{stage2},
+ {grade3,-1,1},{stage3},
+ {grade4,-1,1},{stage4},
+ {grade5,-1,1},{stage5},
+ {grade6,-1,1},{stage6},
+ {grade7,-1,1},{stage7},
+ {grade8,-1,1},{stage8},
+ {grade9,-1,1},{stage9},
+ {modelLow,-1024,0},{modelHigh,.01f,1024},{slot,1,8},
 };
+void loadExtras(){
+  for(auto& row:controls){
+    auto& s=row.setting;
+    if(!std::string_view(s.key).starts_with("NRLayer") && &s!=&modelLow && &s!=&modelHigh && &s!=&slot)continue;
+    float v=s.fallback;
+    if(!get(nullptr,nullptr,s.key,v) || v<row.low || v>row.high || (s.u && v!=std::trunc(v)))v=s.fallback;
+    s.Store(v);
+  }
+}
 struct Row { char key[48]; float value,stock,low,high; unsigned kind; };
 static_assert(sizeof(Row)==68);
 float staged[std::size(controls)]{};
@@ -314,7 +372,7 @@ void apply_controls(){
     effect=std::max(effect,s.effect);
   }
   nr::stack_passes=passes.load();
-  const auto plan=passes.load()*(st::Snapshot().Count(st::Point::Render)?1u:8u);
+  const auto plan=passes.load()*(st::Snapshot().Count(st::Point::Present)?64u:st::Snapshot().Count(st::Point::Render)?1u:8u);
   if(st::configuration.exchange(plan)!=plan)++nr::configuration_generation;
   nr::ApplySettingEffect(effect);
 }
@@ -325,7 +383,7 @@ API int SodiumNR_SettingsV1(host::Row* rows,unsigned count,unsigned write) try {
   constexpr unsigned total=std::size(host::controls);
   if(!host::active)return 0;
   if(!rows)return write?0:total;
-  if(count!=total && count!=107 && count!=102)return 0;
+  if(count!=total && count!=109 && count!=107 && count!=102)return 0;
   const unsigned n=count;
   for(unsigned i=0;i<n;++i){
     auto& r=rows[i];
@@ -365,6 +423,7 @@ API int SodiumNR_ModelState(){
 static int tick_frame(bool for_evaluation) try {
   std::lock_guard guard(host::lifecycle);
   if(!host::active) return 0;
+  host::freshCapture=0;
   host::apply_controls();
   ++nr::presents_observed;
   nr::last_present_steady_ns=nr::SteadyNowNs();
@@ -389,6 +448,7 @@ API int SodiumNR_Releasing(NVSDK_NGX_Handle* h) try {
   if(!host::active || !h) return 0;
   nr::BridgeDeviceLock device(host::context);
   renodx::addons::dlss5::RuntimeLock lock(nr::runtime_mutex);
+  host::freshCapture=0;
   nr::ForgetSourceHandleLocked(h);
   nr::RetireBridgeSetLocked(h);
   return 1;
@@ -402,7 +462,14 @@ API NVSDK_NGX_Result SodiumNR_Evaluate(ID3D11DeviceContext* ctx,const NVSDK_NGX_
   bool called=false;
   NVSDK_NGX_Result result=NVSDK_NGX_Result_FAIL_InvalidParameter;
   auto once=[&] { if(!called){called=true; result=fn(data);} return result; };
-  try {return nr::Ngx11Evaluate(0,"SodiumNR",ctx,h,p,once);}
+  try {
+    host::freshCapture=0;
+    const auto serial=nr::present_capture_serial;
+    auto r=nr::Ngx11Evaluate(0,"SodiumNR",ctx,h,p,once);
+    if(NVSDK_NGX_SUCCEED(r) && nr::present_capture_serial!=serial)
+      host::freshCapture=nr::present_capture_serial;
+    return r;
+  }
   catch(...) {return once();}
 }
 API int SodiumNR_Stop() try {
@@ -496,7 +563,7 @@ bool present(const Surface& f,bool offline) {
     }
     return true;
   };
-  bool use_fg=prefer_fg || !valid(f.game);
+  bool use_fg=(prefer_fg && valid(f.fg)) || !valid(f.game);
   auto& g=use_fg?f.fg:f.game;
   if(!valid(g)) return false;
   for(auto t:{g.motion,g.depth,f.color}) {
@@ -537,13 +604,39 @@ bool present(const Surface& f,bool offline) {
       use_fg?1.f:1.f/f.multiplier,f.reset);
   target.workset_key=reinterpret_cast<const ID3D12Resource*>(&stream);
   stream_lock.reset();
-  st::Scope stage(st::Point::Present,st::Plan{64});
+  st::Scope stage(st::Point::Present,st::Plan{64u*(offline?1u:passes.load())});
   const auto before=successful_evaluations.load();
   bool ok=RunBridge(context,stream.Handle(),&block,nullptr,&target) && successful_evaluations.load()!=before;
   if(!offline) sodium::result(ok,last_input_width,last_input_height,last_output_width,last_output_height);
   return ok;
 }
 }
+// Consume only the guide copy produced by this game's successful Evaluate.
+API int SodiumNR_PresentGame(IDXGISwapChain* swap,ID3D11Texture2D* texture) try {
+  std::lock_guard guard(host::lifecycle);
+  using namespace nr;
+  const auto serial=std::exchange(host::freshCapture,0);
+  if(!serial || !host::active || !enabled.load() || !st::Snapshot().Count(st::Point::Present))return 0;
+  struct BackBuffer { ID3D11Texture2D* p=nullptr; ~BackBuffer(){if(p)p->Release();} } back;
+  if(swap){
+    if(FAILED(swap->GetBuffer(0,IID_PPV_ARGS(&back.p))))return 0;
+    texture=back.p;
+  }
+  if(!texture)return 0;
+  D3D11_TEXTURE2D_DESC d{};texture->GetDesc(&d);
+  for(auto& g:present_guide_sets){
+    if(!g.d3d11 || g.serial!=serial || g.output_width!=d.Width || g.output_height!=d.Height ||
+       SteadyNowNs()-g.captured_ns>kPresentGuideMaxAgeNs)continue;
+    auto& c=g.contract;
+    if(c.motion_x || c.motion_y || c.depth_x || c.depth_y)return 0;
+    Surface f{sizeof(Surface),d.Format==DXGI_FORMAT_R16G16B16A16_FLOAT?3u:
+      d.Format==DXGI_FORMAT_R10G10B10A2_UNORM?2u:1u,unsigned(c.frame_reset),1,texture,
+      {g.motion11,g.depth11,c.input_width,c.input_height,c.create_flags,
+       c.has_motion_scale_x?c.motion_scale_x:1.f,c.has_motion_scale_y?c.motion_scale_y:1.f}};
+    return host::present(f,false);
+  }
+  return 0;
+} catch(...){return 0;}
 API int SodiumNR_Present(const Surface* f) try {
   std::unique_lock guard(host::lifecycle,std::defer_lock);
   if(host::nonblocking) { if(!guard.try_lock()) return 0; }

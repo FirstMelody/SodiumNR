@@ -34,6 +34,7 @@ int wmain(int argc,wchar_t** argv){
  #define LOAD(name,ret,...) auto name=(ret(*)(__VA_ARGS__))GetProcAddress(m,"SodiumNR_" #name); assert(name)
  LOAD(Start,int,void*,const wchar_t*,const wchar_t*);
  LOAD(Frame,int);
+ LOAD(SetBudgetWidth,void,unsigned);
  LOAD(BeginEvaluation,int);
  LOAD(Probe,int);
  LOAD(Created,int,void*,unsigned,void*);
@@ -128,6 +129,20 @@ int wmain(int argc,wchar_t** argv){
         }
         printf("pre=%u mode=%d encoding=%d delivered=%llu skipped=%llu size=%ux%u removed=%x\n",before,mode,int(rows[108].value),s.delivered-previous,s.skipped,s.workW,s.workH,d->GetDeviceRemovedReason());fflush(stdout);
         if(s.delivered<previous+3 || s.workW!=512 || s.workH!=306 || FAILED(d->GetDeviceRemovedReason()))++failures;
+      }
+      for(unsigned limit:{384u,0u}){
+        SetBudgetWidth(limit);
+        sodium::Status status{};
+        for(int k=0;k<(limit?16:50);k++){
+          fill(out.Get(),.5f);
+          assert(BeginEvaluation() && Evaluate(c.Get(),&handle,&p,cb,&n)==1);
+          if(before==2)PresentGame(nullptr,out.Get());
+          c->Flush();Sleep(20);
+          assert(api->read(&status,sizeof(status)));
+          if(status.workW==(limit?384u:512u))break;
+        }
+        printf("budget path=%u limit=%u work=%ux%u target=%ux%u\n",before,limit,status.workW,status.workH,status.targetW,status.targetH);
+        if(status.workW!=(limit?384u:512u)||status.workH!=(limit?230u:306u)||status.desired!=cfg)++failures;
       }
    }
    // Check the actual FP16 surface, not just successful evaluation counts.

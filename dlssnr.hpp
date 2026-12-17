@@ -8681,6 +8681,9 @@ inline void ResolveCreateFlags(
 // guide (render) resolution, or a 33-100% fraction of the reference
 // resolution (the DLSS output for the after path, the NGX color for pre-SR;
 // 1.0 = native).  Shared by both insertion points.
+// Session-only pressure limit. Never write through to the player's profile;
+// retain the normal debounce on recovery and the existing GPU retirement path.
+inline std::atomic<uint32_t> nr_budget_width{0};
 inline void ComputeNrWorkingResolution(
     uint32_t reference_width,
     uint32_t reference_height,
@@ -8697,6 +8700,12 @@ inline void ComputeNrWorkingResolution(
         std::lround(static_cast<double>(reference_width) * scale)));
     nr_height = std::max(1u, static_cast<uint32_t>(
         std::lround(static_cast<double>(reference_height) * scale)));
+  }
+  const auto ceiling = nr_budget_width.load(std::memory_order_relaxed);
+  if (ceiling && nr_width > ceiling) {
+    nr_height = std::max(1u, static_cast<uint32_t>(
+        (uint64_t(nr_height) * ceiling + nr_width / 2) / nr_width));
+    nr_width = ceiling;
   }
 }
 
@@ -8743,13 +8752,18 @@ inline bool CommitNrResolution(
             + std::to_string(nr_width) + "x" + std::to_string(nr_height));
     return true;
   }
-  if (nr_resolution_commit_now.exchange(false)) {
+  // Under pressure the old, larger allocation can itself prevent recovery.
+  // Only bypass debounce for an actual downshift past the budget limit.
+  const auto limit = nr_budget_width.load(std::memory_order_relaxed);
+  const bool reduce = limit && feature.input_width > limit && nr_width <= limit;
+  if (nr_resolution_commit_now.exchange(false) || reduce) {
     feature.debounce_width = 0;
     feature.debounce_height = 0;
     feature.debounce_frames = 0;
     Log(
         reshade::log::level::info,
-        "NR working resolution committed immediately (overlay): "
+        std::string(reduce ? "NR working resolution reduced (VRAM): "
+                           : "NR working resolution committed immediately (overlay): ")
             + std::to_string(nr_width) + "x" + std::to_string(nr_height));
     return true;
   }

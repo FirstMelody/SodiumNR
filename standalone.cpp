@@ -130,10 +130,14 @@ BOOL WINAPI DllMain(HMODULE m,DWORD why,LPVOID) {
   return TRUE;
 }
 API const sodium::Api* SodiumNR_GetApi(unsigned version) {return version==1?&sodium::api:nullptr;}
+API void SodiumNR_SetBudgetWidth(unsigned width) {
+  nr::nr_budget_width.store(width ? std::clamp(width, 320u, 16384u) : 0u, std::memory_order_relaxed);
+}
 API int SodiumNR_Start(ID3D11DeviceContext* ctx,const wchar_t* folder,const wchar_t* source) try {
   using namespace host;
   std::lock_guard guard(lifecycle);
   if(context || !ctx || ctx->GetType()!=D3D11_DEVICE_CONTEXT_IMMEDIATE || !folder || !fs::path(folder).is_absolute()) return 0;
+  SodiumNR_SetBudgetWidth(0);
   base=folder;
   fs::create_directories(base);
   profile.clear();

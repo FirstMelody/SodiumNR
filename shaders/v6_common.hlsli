@@ -20,7 +20,8 @@ PUSH_CONSTANTS(CodecConstants) {
   // 0 = divisor/sRGB family (linear/Divisor, hue knee at 0.75); 1 = Display
   // fixed curve (localized shadow toe + hue knee; Divisor carries the anchor);
   // 2 = the divisor family with the neural-floor chroma guard in
-  // UpgradeToneMap (NRNeuralFloorGuard).  Only `Curve == 1u` selects the
+  // UpgradeToneMap (NRNeuralFloorGuard).  3/4 = perceptual proxy with regular/source-preserving commit.
+  // Modes 1, 3 and 4 select the
   // Display branches, so 2 encodes and resolves as the divisor family.
   uint Curve;
   // 1 = apply the commit's dark-pedestal removal (NRPedestalRestore on);
@@ -342,7 +343,8 @@ float3 ResolvePixel(uint2 pixel, float3 original) {
   const float3 neural = SampleNeuralLinearBilinear(max(NeuralSize, uint2(1, 1)), pixel);
   float3 result;
   [branch]
-  if (Curve == 1u) {
+  if (Curve == 1u || Curve == 3u || Curve == 4u) {
+    if (Curve == 4u && (all(neural == proxy) || ColorStrength == 0)) return original;
     // Display codec: apply the neural residual directly in bounded log space.
     // N == P is exact identity.  Luma is bounded to +/-2 stops and chroma to
     // +/-ChromaClampStops so invalid ratios cannot explode the untouched HDR
@@ -350,7 +352,8 @@ float3 ResolvePixel(uint2 pixel, float3 original) {
     const float3 safe_ratio =
         max(neural, 1.0 / 1024.0) / max(proxy, 1.0 / 1024.0);
     const float3 lg = log2(safe_ratio);
-    const float luma = dot(lg, float3(0.212639, 0.715169, 0.072192));
+    const float luma = Curve == 1u ? dot(lg, float3(0.212639, 0.715169, 0.072192))
+        : log2(max(Luminance(neural),1./1024) / max(Luminance(proxy),1./1024));
     const float3 chroma = lg - luma;
     // Consistent transfer (TransferMode 1).  The ratio N/P undoes the encode
     // gain g(m_P) the proxy was built with, but a brightness edit moves the
@@ -367,7 +370,7 @@ float3 ResolvePixel(uint2 pixel, float3 original) {
     // Both gains come from the same forward function, so N == P stays an
     // exact identity.
     float correction = 0.0;
-    if (TransferMode == 1u) {
+    if (Curve == 1u && TransferMode == 1u) {
       const float m_proxy =
           DisplayCurveInverse(max(proxy.x, max(proxy.y, proxy.z)));
       const float m_target =
@@ -393,7 +396,12 @@ float3 ResolvePixel(uint2 pixel, float3 original) {
       const float w = smoothstep(kDisplayKnee, kDisplayKnee * 2.0, m);
       l_guarded = max(l, lerp(-2.0, -HighlightGuardStops, w));
     }
-    const float3 c = clamp(chroma, -ChromaClampStops, ChromaClampStops);
+    float3 c = clamp(chroma, -ChromaClampStops, ChromaClampStops);
+    if (Curve >= 3u) {
+      float magnitude = max(abs(original.x),max(abs(original.y),abs(original.z)));
+      float negative = max(0,-min(original.x,min(original.y,original.z)));
+      if(magnitude>0) c *= 1-smoothstep(0,.05,negative/magnitude);
+    }
     // The whole bounded gain rides the denominator-floor trust: the luma term
     // used to bypass it, so in the floor-dominated band of a very dark title
     // every pixel carried a +/-2-stop multiplier built from ratio noise, with
@@ -409,7 +417,7 @@ float3 ResolvePixel(uint2 pixel, float3 original) {
     const float divisor = Divisor > 0.0
         ? Divisor
         : max(OutputOriginal.Load(int3(0, 0, 0)).r, 1e-8);
-    const float3 upgraded = UpgradeToneMap(max(original, 0.0) / divisor, proxy, neural) * divisor;
+    const float3 upgraded = UpgradeToneMap(max(original, 0.0) / divisor, proxy, neural) * divisor + min(original, 0.0);
     const float original_y = max(Luminance(original), 0.0);
     const float upgraded_y = Luminance(upgraded);
     const float ratio = original_y == 0.0 ? 1.0 : clamp(upgraded_y / original_y, 0.0, 4.0);
@@ -422,6 +430,6 @@ float3 ResolvePixel(uint2 pixel, float3 original) {
   // ceiling instead, keeping its hue (rc11, DATA-09).  Below the ceiling
   // this is the identity.
   const float peak = max(result.x, max(result.y, result.z));
-  if (peak > 65504.0) result *= 65504.0 / peak;
+  if (Curve != 4u && peak > 65504.0) result *= 65504.0 / peak;
   return result;
 }

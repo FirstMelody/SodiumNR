@@ -7,6 +7,8 @@
 #include <wrl/client.h>
 using Microsoft::WRL::ComPtr;
 int wmain(int argc,wchar_t** argv){
+ // smoke.cmd <absolute model DLL> --codecs runs real inference on synthetic frames.
+ const bool codecs=argc==3 && std::wstring_view(argv[2])==L"--codecs";
  ComPtr<ID3D11Device> d;
  ComPtr<ID3D11DeviceContext> c;
  assert(SUCCEEDED(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,0,nullptr,0,D3D11_SDK_VERSION,&d,nullptr,&c)));
@@ -18,7 +20,8 @@ int wmain(int argc,wchar_t** argv){
  std::filesystem::create_directories(path);
  auto ini=path/"source.ini";
  auto original=std::string("[RenoDX.DLSS5]\nNRDiagnostics=1\nNeuralUplift=0\nNRRuntimePath=missing.dll\nNRModelStyleSensitivity=1.2\nNRShotKey=118\nNRSleepMode=1\n[Other]\nNeuralUplift=1\n");
- if(argc==2){
+ if(codecs)original="[RenoDX.DLSS5]\nNRDiagnostics=1\nNeuralUplift=0\nNRRuntimePath=missing.dll\nNRSleepMode=1\n";
+ if(argc==2 || codecs){
   std::filesystem::path runtime(argv[1]);
   assert(runtime.is_absolute() && std::filesystem::exists(runtime));
   auto utf8=runtime.u8string();
@@ -48,9 +51,69 @@ int wmain(int argc,wchar_t** argv){
  assert(Probe());
  struct Row {char key[48];float value,stock,low,high;unsigned kind;};
  LOAD(SettingsV1,int,Row*,unsigned,unsigned);
- constexpr unsigned count=107;
+ constexpr unsigned count=109;
  Row rows[count]{};
  assert(SettingsV1(nullptr,0,0)==count && SettingsV1(rows,count,0)==count);
+ assert(!strcmp(rows[107].key,"NRCodecMode") && rows[107].value==(i?5:2));
+ assert(!strcmp(rows[108].key,"NRSourceEncoding") && rows[108].value==(i?4:0));
+ if(codecs){
+   unsigned handle=10;
+   renodx::addons::dlss5::bridge::OwnedParameters p;
+   D3D11_TEXTURE2D_DESC desc{};
+   desc.Width=640;desc.Height=384;desc.ArraySize=desc.MipLevels=desc.SampleDesc.Count=1;
+   desc.Format=DXGI_FORMAT_R16G16B16A16_FLOAT;
+   desc.BindFlags=D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+   ComPtr<ID3D11Texture2D> color,out;
+   assert(SUCCEEDED(d->CreateTexture2D(&desc,nullptr,&color)));
+   assert(SUCCEEDED(d->CreateTexture2D(&desc,nullptr,&out)));
+   p.Set(NVSDK_NGX_Parameter_Color,static_cast<ID3D11Resource*>(color.Get()));
+   p.Set(NVSDK_NGX_Parameter_Output,static_cast<ID3D11Resource*>(out.Get()));
+   p.Set(NVSDK_NGX_Parameter_Width,640u);p.Set(NVSDK_NGX_Parameter_Height,384u);
+
+
+   auto fill=[&](ID3D11Texture2D* tex,float value){
+      ComPtr<ID3D11UnorderedAccessView> uav;
+      assert(SUCCEEDED(d->CreateUnorderedAccessView(tex,nullptr,&uav)));
+      const float v[]={value,.55f*value,.2f*value,1};
+      c->ClearUnorderedAccessViewFloat(uav.Get(),v);
+   };
+   fill(color.Get(),.4f);fill(out.Get(),.5f);
+   ComPtr<ID3D11Texture2D> mv,depth;
+   desc.Format=DXGI_FORMAT_R16G16_FLOAT;assert(SUCCEEDED(d->CreateTexture2D(&desc,nullptr,&mv)));fill(mv.Get(),0.f);
+   desc.Format=DXGI_FORMAT_R32_FLOAT;assert(SUCCEEDED(d->CreateTexture2D(&desc,nullptr,&depth)));fill(depth.Get(),.8f);
+   p.Set(NVSDK_NGX_Parameter_MotionVectors,static_cast<ID3D11Resource*>(mv.Get()));
+   p.Set(NVSDK_NGX_Parameter_Depth,static_cast<ID3D11Resource*>(depth.Get()));
+   p.Set(NVSDK_NGX_Parameter_OutWidth,640u);p.Set(NVSDK_NGX_Parameter_OutHeight,384u);
+   p.Set(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags, int(NVSDK_NGX_DLSS_Feature_Flags_IsHDR|NVSDK_NGX_DLSS_Feature_Flags_MVLowRes));
+   p.Set(NVSDK_NGX_Parameter_MV_Scale_X,640.f);p.Set(NVSDK_NGX_Parameter_MV_Scale_Y,384.f);
+   p.Set(NVSDK_NGX_Parameter_Jitter_Offset_X,.125f);p.Set(NVSDK_NGX_Parameter_Jitter_Offset_Y,-.2f);
+   assert(Created(&handle,NVSDK_NGX_Feature_SuperSampling,&p));
+   int n=0;
+   auto cb=+[](void* x)->unsigned{++*static_cast<int*>(x);return 1;};
+   auto api=GetApi(1);
+   int failures=0;
+   const std::pair<int,int> variants[]={{2,0},{4,0},{5,0},{5,4},{5,5},{5,1},{5,3},{2,0}};
+   for(unsigned before:{1u,0u}){
+      sodium::Config cfg{1,before,1,1.f};assert(api->submit(&cfg,16));
+      for(auto [mode,encoding]:variants){
+
+        rows[107].value=float(mode);
+        rows[108].value=float(encoding);
+        assert(SettingsV1(rows,count,1)==count);
+        sodium::Status s{};api->read(&s,sizeof(s));auto previous=s.delivered;
+        for(int k=0;k<16;k++){
+          assert(BeginEvaluation());
+          assert(Evaluate(c.Get(),&handle,&p,cb,&n)==1);
+          c->Flush();Sleep(20);
+          api->read(&s,sizeof(s));
+          if(s.delivered>=previous+3)break;
+        }
+        printf("pre=%u mode=%d encoding=%d delivered=%llu skipped=%llu size=%ux%u removed=%x\n",before,mode,int(rows[108].value),s.delivered-previous,s.skipped,s.workW,s.workH,d->GetDeviceRemovedReason());fflush(stdout);
+        if(s.delivered<previous+3 || FAILED(d->GetDeviceRemovedReason()))++failures;
+      }
+   }
+   assert(Releasing(&handle));assert(Stop());assert(FreeLibrary(m));return failures;
+ }
  assert(!strcmp(rows[2].key,"NRStyle") && rows[2].stock==1 && rows[2].value==(i==0?1:i==1?0:2));
  assert(!strcmp(rows[45].key,"NRPass2Style") && rows[45].stock==0);
  assert(!strcmp(rows[102].key,"NRSdrBlackRestore") && rows[102].stock==3 && rows[102].value==(i?2:3));
@@ -82,11 +145,16 @@ int wmain(int argc,wchar_t** argv){
  rows[102].value=2;
  rows[103].value=3;
  rows[104].value=1;
+ rows[107].value=5;
+ rows[108].value=6;
+ assert(!SettingsV1(rows,count,1));
+ rows[108].value=4;
  assert(SettingsV1(rows,count,1)==count);
+ assert(SettingsV1(rows,107,0)==107 && SettingsV1(rows,107,1)==107);
  // A legacy writer must preserve even pending HDR/SDR changes.
  assert(SettingsV1(rows,102,0)==102 && SettingsV1(rows,102,1)==102 && Frame());
  assert(SettingsV1(rows,count,0)==count && rows[0].value==.625f &&
-        rows[102].value==2 && rows[103].value==3 && rows[104].value==1 &&
+        rows[107].value==5 && rows[108].value==4 && rows[102].value==2 && rows[103].value==3 && rows[104].value==1 &&
         rows[10].value==1 && rows[11].value==1.25f && rows[39].value==3 && rows[41].value==.75f && rows[71].value==(argc==2?1.2f:.5f));
  unsigned handle=10;
  renodx::addons::dlss5::bridge::OwnedParameters p;

@@ -1,6 +1,8 @@
 #define DEBUG_LEVEL_0
 #define SODIUM_STANDALONE 1
 #include <windows.h>
+#include <atomic>
+#include <string_view>
 #include <filesystem>
 #include <fstream>
 #include <charconv>
@@ -18,7 +20,15 @@ inline std::mutex logs;
 inline bool diagnostics=false;
 inline std::map<std::string,std::string> profile;
 template<class T> void log(T level,const char* msg) {
-  if(!diagnostics && int(level)>2) return;
+  // Keep the first few actual frame contracts for reload diagnostics.
+  // Game handles and the per-second GPU counters stay in verbose mode.
+  if(!diagnostics && int(level)>2) {
+    static std::atomic_uint contracts{};
+    std::string_view line(msg ? msg : "");
+    if((!line.starts_with("DLSS5 Generic: frame contract ") &&
+        !line.starts_with("DLSS5 Generic: NR guide contract:")) ||
+       contracts.fetch_add(1,std::memory_order_relaxed)>=8) return;
+  }
   std::lock_guard guard(logs);
   std::ofstream(base/"SodiumNR.log",std::ios::app)<<GetTickCount64()<<" "<<msg<<'\n';
 }
@@ -284,6 +294,7 @@ constexpr Range controls[]={
  // Append to preserve the v1 prefix for older hosts.
  {sdrRestore,0,3},{kSetDisplayPedestal,0,3},{kSetPqCalibration,.005f,16.f},
  {kSetDiffuseWhite,80,1000},{kSetPaperWhiteScale,.005f,16.f},
+ {kSetCodecMode,0,5},{kSetSourceEncoding,0,5},
 
 };
 struct Row { char key[48]; float value,stock,low,high; unsigned kind; };
@@ -314,7 +325,7 @@ API int SodiumNR_SettingsV1(host::Row* rows,unsigned count,unsigned write) try {
   constexpr unsigned total=std::size(host::controls);
   if(!host::active)return 0;
   if(!rows)return write?0:total;
-  if(count!=total && count!=102)return 0;
+  if(count!=total && count!=107 && count!=102)return 0;
   const unsigned n=count;
   for(unsigned i=0;i<n;++i){
     auto& r=rows[i];

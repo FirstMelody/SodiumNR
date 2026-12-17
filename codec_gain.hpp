@@ -23,6 +23,8 @@ enum class Encoding : uint8_t {
   Sdr = 0,
   Linear = 1,
   Pq = 2,
+  Gamma22 = 3,
+  Gamma24 = 4,
 };
 
 struct SourceUnits {

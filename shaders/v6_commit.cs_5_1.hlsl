@@ -6,6 +6,37 @@ VK_BINDING(5) RWTexture2D<float4> BlockMean : register(u1);
 void main(uint3 dispatch_id : SV_DispatchThreadID) {
   const uint2 pixel = dispatch_id.xy;
   if (any(pixel >= Size)) return;
+  // Source preserving: transfer only the linear change to the original
+  // encoded sample. Identity pixels and alpha survive without a round trip.
+  [branch] if (Curve == 4u) {
+    float4 nativeSample = OutputOriginal.Load(int3(pixel,0));
+    float3 before = Proxy.Load(int3(pixel,0)).rgb;
+    float3 after = Original.Load(int3(pixel,0)).rgb;
+    if (all(before == after) || !all(isfinite(before)) || !all(isfinite(after))) {
+      Output[VK_OUTPUT_PIXEL(pixel)] = nativeSample;
+      return;
+    }
+    float3 delta = after-before;
+    float3 src = nativeSample.rgb;
+    float3 edited;
+    if (Encoding == 2 || Encoding == 4) {
+      if (Encoding == 4) delta = Bt709ToBt2020(delta);
+      float3 base = PQToLinear(src);
+      edited = src + (LinearToPQ(saturate(base+delta)) - LinearToPQ(base));
+    } else if (Encoding == 3) {
+      float3 base = SrgbDecodeExtended(src);
+      edited = src + (SrgbEncodeExtended(base+delta) - SrgbEncodeExtended(base));
+    } else if (Encoding == 5 || Encoding == 6) {
+      float gamma = Encoding == 5 ? 2.2 : 2.4;
+      float3 base = sign(src)*pow(abs(src),gamma);
+      float3 v = base+delta;
+      edited = sign(v)*pow(abs(v),1/gamma);
+    } else {
+      edited = src+delta;
+    }
+    Output[VK_OUTPUT_PIXEL(pixel)] = float4(edited,nativeSample.a);
+    return;
+  }
   const int2 block_max = int2((Size + 31u) / 32u) - int2(1, 1);
   const float2 block_pos = (float2(pixel) + 0.5) / 32.0 - 0.5;
   const int2 b0 = clamp(int2(floor(block_pos)), int2(0, 0), block_max);
@@ -57,6 +88,9 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
     Output[VK_OUTPUT_PIXEL(pixel)] = float4(LinearToPQ(max(result, 0.0)), value.a);
   } else if (Encoding == 3u) {
     Output[VK_OUTPUT_PIXEL(pixel)] = float4(SrgbEncodeExtended(result), value.a);
+  } else if (Encoding == 5u || Encoding == 6u) {
+    float gamma = Encoding == 5u ? 2.2 : 2.4;
+    Output[VK_OUTPUT_PIXEL(pixel)] = float4(sign(result)*pow(abs(result),1/gamma),value.a);
   } else {
     Output[VK_OUTPUT_PIXEL(pixel)] = float4(result, value.a);
   }

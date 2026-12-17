@@ -670,6 +670,7 @@ inline DescriptorHandle DescriptorHeapSlot(
 }
 
 struct FinalResources {
+  bool preserve_source = false;
   ID3D12Resource* direct_target = nullptr;
   ID3D12Resource* original = nullptr;
   ID3D12Resource* proxy = nullptr;
@@ -5562,6 +5563,9 @@ inline uint8_t InferHdrMode(DXGI_FORMAT format) {
 // one-shot line below is what such a log would show, and NRSourceEncoding=1
 // (display-referred SDR, decoded to light since rc11) is the override.
 inline uint8_t FrameHdrMode(DXGI_FORMAT format, uint32_t create_flags) {
+  // Explicit source encodings must go through linearize even on a UNORM source.
+  if (source_encoding.load() != 0 || codec_mode.load() >= 4u)
+    return std::max<uint8_t>(InferHdrMode(format), 1u);
   if ((create_flags & NVSDK_NGX_DLSS_Feature_Flags_IsHDR) != 0) {
     return std::max<uint8_t>(InferHdrMode(format), 1u);
   }
@@ -5599,6 +5603,8 @@ inline codec::SourceUnits InterpretSourceUnits(uint8_t hdr_mode) {
     encoding_choice = 2u;
   }
   switch (encoding_choice) {
+    case 4u: units.encoding = codec::Encoding::Gamma22; break;
+    case 5u: units.encoding = codec::Encoding::Gamma24; break;
     case 1u:  // SDR: display-referred sRGB-encoded values in a float buffer,
               // relative; v6_linearize decodes them (V6EncodingConstant)
       units.encoding = codec::Encoding::Sdr;
@@ -5637,6 +5643,8 @@ inline uint32_t V6EncodingConstant(const codec::SourceUnits& units) {
     // swapchain), converted to BT.709 around the v6 chain.
     case codec::Encoding::Pq: return units.bt2020 ? 4u : 2u;
     case codec::Encoding::Sdr: return 3u;
+    case codec::Encoding::Gamma22: return 5u;
+    case codec::Encoding::Gamma24: return 6u;
     default: return 1u;
   }
 }
@@ -5769,6 +5777,9 @@ inline FinalResources* EnsureWorkset(
   // color contract.
   const codec::SourceUnits current_units =
       units_override != nullptr ? *units_override : InterpretSourceUnits(hdr_mode);
+  // Keep NGX proxy and neural output FP16. Only the source and resolve
+  // surfaces need FP32 for native delta transfer.
+  const bool preserve = hdr_mode != 0 && codec_mode.load() == 5u;
   uint32_t look_alloc = look_surfaces;
   const auto contract_matches = [&](const FinalResources& resources) {
     return resources.original != nullptr
@@ -5780,6 +5791,7 @@ inline FinalResources* EnsureWorkset(
         && resources.with_pre_sr_color == create_pre_sr_color
         && resources.stack_passes == requested_stack
         && resources.hdr_mode == hdr_mode
+        && resources.preserve_source == preserve
         && resources.units.encoding == current_units.encoding
         && resources.units.absolute == current_units.absolute
         && resources.units.unit_nits == current_units.unit_nits
@@ -5899,7 +5911,8 @@ inline FinalResources* EnsureWorkset(
   const DXGI_FORMAT concrete_format = ConcreteResourceFormat(format);
   const DXGI_FORMAT codec_format = CodecViewFormat(concrete_format);
   if (!SupportsCodecFormat(device, codec_format)
-      || !SupportsCodecFormat(device, kWorkingFormat)) {
+      || !SupportsCodecFormat(device, kWorkingFormat)
+      || (preserve && !SupportsCodecFormat(device, DXGI_FORMAT_R32G32B32A32_FLOAT))) {
     // One-shot: the v5 auto-retry re-attempts failed features periodically
     // (FeatureFailureExpired backoff), and re-logging the same unsupported
     // format every interval is noise.  The latest NGX result stays visible
@@ -5923,6 +5936,7 @@ inline FinalResources* EnsureWorkset(
   resources.format = format;
   resources.resource_format = concrete_format;
   resources.working_format = kWorkingFormat;
+  resources.preserve_source = preserve;
   resources.with_pre_sr_color = create_pre_sr_color;
   resources.hdr_mode = hdr_mode;
   MarkWorksetUsed(&resources);
@@ -5969,7 +5983,7 @@ inline FinalResources* EnsureWorkset(
           D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
           &resources.nr_output,
           L"DLSS5 Generic raw neural output")
-      || (hdr_mode == 0
+      || ((hdr_mode == 0 || preserve)
           && !CreateScratchTexture(
               device,
               output_width,
@@ -6005,10 +6019,12 @@ inline FinalResources* EnsureWorkset(
   // norm_scale is the single divisor texel produced from work0 and consumed
   // in the same command list before NR evaluates.
   if (hdr_mode != 0) {
-    resources.decoded = resources.original;
-    resources.decoded->AddRef();
+    if (!preserve) {
+      resources.decoded = resources.original;
+      resources.decoded->AddRef();
+    }
     const DXGI_FORMAT work_format =
-        concrete_format == DXGI_FORMAT_R32G32B32A32_FLOAT
+        (preserve || concrete_format == DXGI_FORMAT_R32G32B32A32_FLOAT)
             ? DXGI_FORMAT_R32G32B32A32_FLOAT
             : DXGI_FORMAT_R16G16B16A16_FLOAT;
     // The committed divisor is the stream's (NormStream): bound when it
@@ -6183,7 +6199,7 @@ inline FinalResources* EnsureWorkset(
                                           : resources.decoded_alt));
     const DXGI_FORMAT reference_format =
         hdr_mode != 0
-            ? (concrete_format == DXGI_FORMAT_R32G32B32A32_FLOAT
+            ? ((preserve || concrete_format == DXGI_FORMAT_R32G32B32A32_FLOAT)
                    ? DXGI_FORMAT_R32G32B32A32_FLOAT
                    : DXGI_FORMAT_R16G16B16A16_FLOAT)
             : codec_format;
@@ -6287,7 +6303,7 @@ inline FinalResources* EnsureWorkset(
     // autoscale set is work0 in all four slots; its shader only reads t0.
     // Pass SRV sets above use t3=norm_scale for relative-HDR encode.
     const DXGI_FORMAT work_view_format =
-        concrete_format == DXGI_FORMAT_R32G32B32A32_FLOAT
+        (preserve || concrete_format == DXGI_FORMAT_R32G32B32A32_FLOAT)
             ? DXGI_FORMAT_R32G32B32A32_FLOAT
             : DXGI_FORMAT_R16G16B16A16_FLOAT;
     ID3D12Resource* const commit_final[2] = {resources.work_a, resources.work_b};
@@ -6298,12 +6314,14 @@ inline FinalResources* EnsureWorkset(
           set == 0 ? kDescriptorCommitASet : kDescriptorCommitBSet;
       for (uint32_t slot = 0; slot < 4; ++slot) {
         const bool scale_slot = slot == 2 && commit_scale;
-        ID3D12Resource* const viewed = slot == 0 ? commit_final[set]
+        const bool native_slot = preserve && slot == 3;
+        ID3D12Resource* const viewed = native_slot ? resources.original
+            : slot == 0 ? commit_final[set]
             : scale_slot                         ? resources.norm_scale
                                                  : resources.work0;
         resources.bound_sources[set_base + slot] = viewed;
         srv.Format =
-            scale_slot ? DXGI_FORMAT_R32G32B32A32_FLOAT : work_view_format;
+            native_slot ? codec_format : scale_slot ? DXGI_FORMAT_R32G32B32A32_FLOAT : work_view_format;
         device->CreateShaderResourceView(
             viewed, &srv,
             DescriptorHeapSlot(heap_start, set_base + slot, resources.descriptor_size));
@@ -6415,8 +6433,7 @@ inline FinalResources* EnsureWorkset(
           << " format=" << static_cast<uint32_t>(format);
   if (hdr_mode != 0) {
     message << " hdr=v6"
-            << (resources.units.encoding == codec::Encoding::Pq ? "/PQ"
-                                                                : "/linear")
+            << " encoding=" << V6EncodingConstant(resources.units)
             << (resources.units.absolute ? " absolute" : " relative");
   }
   message << " (workset " << (worksets.size() + 1) << '/'
@@ -6915,11 +6932,20 @@ template <typename Resources>
 inline bool FrameDisplayCodec(const Resources& resources) {
   if (resources.hdr_mode == 0) return false;
   const uint32_t mode = codec_mode.load();
-  if (mode == 3u) return true;
+  if (mode >= 3u) return true;
   if (mode == 2u) {
     return !(resources.units.absolute && resources.units.unit_nits > 0.f);
   }
   return false;
+}
+
+template <typename Resources>
+inline uint32_t FrameCurve(const Resources& resources) {
+  const auto mode = codec_mode.load(std::memory_order_relaxed);
+  if (mode == 5u) return 4u;
+  if (mode == 4u) return 3u;
+  if (FrameDisplayCodec(resources)) return 1u;
+  return neural_floor_guard.load(std::memory_order_relaxed) ? 2u : 0u;
 }
 
 // Whether v6_commit removes the model's dark pedestal on this frame (its
@@ -6939,7 +6965,7 @@ inline bool FrameDisplayCodec(const Resources& resources) {
 template <typename Resources>
 inline bool FramePedestalRemoval(const Resources& resources) {
   const auto policy = display_pedestal.load(std::memory_order_relaxed);
-  if (policy == 3u) return false;
+  if (policy == 3u || codec_mode.load() >= 4u) return false;
   if (!FrameDisplayCodec(resources) || policy == 1u) return true;
   return resources.units.absolute && resources.units.unit_nits > 0.f;
 }
@@ -7029,7 +7055,9 @@ inline FeedSource SelectFeed(
       != 0;
   FeedSource feed = FeedSource::kV1;
   if (hdr_mode == 0 || units.absolute || !feed_ready
-      || units.encoding == codec::Encoding::Sdr || mode == 1u) {
+      || units.encoding == codec::Encoding::Sdr
+      || units.encoding == codec::Encoding::Gamma22
+      || units.encoding == codec::Encoding::Gamma24 || mode == 1u) {
     feed = FeedSource::kV1;
   } else if (mode == 2u) {
     feed = readable ? FeedSource::kTexture : FeedSource::kFixed;
@@ -7192,7 +7220,9 @@ inline void LogFrameContract(
           << " hdr=" << static_cast<uint32_t>(res.hdr_mode)
           << " flags=0x" << std::hex << current.create_flags << std::dec
           << " encoding="
-          << (res.units.encoding == codec::Encoding::Pq ? "pq"
+          << (res.units.encoding == codec::Encoding::Gamma22 ? "gamma2.2"
+              : res.units.encoding == codec::Encoding::Gamma24 ? "gamma2.4"
+              : res.units.encoding == codec::Encoding::Pq ? "pq"
               : res.units.encoding == codec::Encoding::Linear ? "linear" : "sdr")
           << " units=" << (res.units.absolute ? "absolute" : "relative")
           << " unit_nits=" << res.units.unit_nits
@@ -7228,7 +7258,7 @@ inline void LogFrameContract(
           << ",epoch:" << norm_snap_epoch.load(std::memory_order_relaxed)
           << ",reset:" << norm_snap_reset.load(std::memory_order_relaxed)
           << "} ws=" << res.id
-          << " curve=" << (FrameDisplayCodec(res) ? 1u : 0u)
+          << " curve=" << FrameCurve(res)
           << " exposure=" << ExposureContractText(current.exposure)
           << " feed=" << FeedText(feed)
           << " stack=" << res.stack_passes
@@ -7391,9 +7421,7 @@ inline V6CodecConstants MakeV6Constants(
       color_strength,
       encoding,
       dark_gate,
-      FrameDisplayCodec(resources)                               ? 1u
-      : neural_floor_guard.load(std::memory_order_relaxed) ? 2u
-                                                           : 0u,
+      FrameCurve(resources),
       // PedestalGate: the commit's dark-pedestal removal on this frame.
       FramePedestalRemoval(resources) ? 1.f : 0.f,
       0.f,
@@ -8893,7 +8921,9 @@ __declspec(noinline) inline void SetPresentCaptureMeta(
        << "\ncicp=" << (res.hdr_mode != 0 ? "9,16,0,1" : "1,13,0,1")
        << "\nreshade_effects_and_overlay=excluded"
        << "\nencoding="
-       << (res.units.encoding == codec::Encoding::Pq ? "pq"
+       << (res.units.encoding == codec::Encoding::Gamma22 ? "gamma2.2"
+              : res.units.encoding == codec::Encoding::Gamma24 ? "gamma2.4"
+              : res.units.encoding == codec::Encoding::Pq ? "pq"
            : res.units.encoding == codec::Encoding::Linear ? "linear" : "sdr")
        << "\nunits=" << (res.units.absolute ? "absolute" : "relative")
        << "\nunit_nits=" << res.units.unit_nits
@@ -8901,7 +8931,7 @@ __declspec(noinline) inline void SetPresentCaptureMeta(
        << "\ncodec_mode=" << codec_mode.load()
        << "\npresent_ui_correction=" << (present.ui_correction ? 1 : 0)
        << "\nlook=" << look_wanted
-       << "\ncurve=" << (FrameDisplayCodec(res) ? 1u : 0u)
+       << "\ncurve=" << FrameCurve(res)
        << "\nnormalization=" << (frame_divisor > 0.f ? "fixed" : "gpu-frame")
        << "\ndivisor=" << frame_divisor
        << "\npedestal_cap=" << v6_pedestal_cap
@@ -10877,6 +10907,10 @@ inline bool ProcessInlinePreSR(
       }
     }
     SetSourceView(device, res, color, kDescriptorLinearizeSet);
+    if (res.preserve_source) {
+      SetSourceView(device, res, color, kDescriptorCommitASet + 3);
+      if (res.work_b) SetSourceView(device, res, color, kDescriptorCommitBSet + 3);
+    }
     Transition(
         command_list,
         res.work0,
@@ -11380,7 +11414,7 @@ inline bool ProcessInlinePreSR(
   D3D12_RESOURCE_STATES* work_final_state = nullptr;
   // Linear FP16 without pedestal correction has already reached its final
   // encoding in the resolve UAV. Preserve conversions and trace captures.
-  if (shared_color && res.hdr_mode != 0 && v6_encoding == 1u
+  if (shared_color && !res.preserve_source && res.hdr_mode != 0 && v6_encoding == 1u
       && color_desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT
       && !FramePedestalRemoval(res) && !norm_trace_enabled.load(std::memory_order_relaxed)) {
     final_surface = work_out_surfaces[executed & 1];
@@ -23014,7 +23048,7 @@ inline void LoadConfiguration() {
   vk::state_restore = SanitizeEnumKey(
       saved_vk_state_restore, defaults::kVkStateRestore, 0u, 1u, "NRVkStateRestore");
   codec_mode = SanitizeEnumKey(
-      saved_codec_mode, defaults::kCodecMode, 0u, 3u, "NRCodecMode");
+      saved_codec_mode, defaults::kCodecMode, 0u, 5u, "NRCodecMode");
   proxy_anchor_nits = SanitizeFloatKey(
       saved_anchor, defaults::kProxyAnchorNits, 0.5f, 32.f, "NRProxyAnchor");
   preset = SanitizeEnumKey(saved_preset, defaults::kPreset, 0u, 3u, "NRPreset");
@@ -23048,7 +23082,7 @@ inline void LoadConfiguration() {
       saved_pq_calibration, defaults::kPqCalibration, 0.005f, 16.f,
       "NRPQCalibration");
   source_encoding = SanitizeEnumKey(
-      saved_source_encoding, defaults::kSourceEncoding, 0u, 3u,
+      saved_source_encoding, defaults::kSourceEncoding, 0u, 5u,
       "NRSourceEncoding");
   // Primaries only feeds the interpretation readout; the enum guard keeps a
   // corrupted line from drifting the label.

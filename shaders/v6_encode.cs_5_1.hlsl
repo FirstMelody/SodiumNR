@@ -1,4 +1,5 @@
 #include "v6_common.hlsli"
+#include "perceptual.hlsli"
 
 [numthreads(16, 16, 1)]
 void main(uint3 dispatch_id : SV_DispatchThreadID) {
@@ -34,6 +35,10 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
   const float divisor = Divisor > 0.0
       ? Divisor
       : max(OutputOriginal.Load(int3(0, 0, 0)).r, 1e-8);
+  [branch] if (Curve == 3u || Curve == 4u) {
+    Output[pixel] = float4(SrgbEncode(PerceptualProxy(proxy/divisor)), 1);
+    return;
+  }
   proxy = max(proxy, 0.0) / divisor;
   // Hue-preserving shoulder: compress uniformly from the max channel instead
   // of per channel. Per-channel clipping skewed bright colored content

@@ -1484,8 +1484,8 @@ inline bool RunBridge(ID3D11DeviceContext* context,
     const auto& successes = pre ? successful_pre_sr_evaluations : successful_evaluations;
     const auto baseline = successes.load();
     bool touched = false;
-    // Before upscaling: the pipeline left NR's result in the game's Color
-    // (only on a true return; a decline leaves the game's image alone).
+    // A successful pre-SR run writes the private Color twin and returns
+    // it to COMMON. Only then can the D3D11 redirect use it.
     bool swapped = false;
     // The twin NR runs on, and the state the pipeline reads it in: NR writes
     // the Output twin after upscaling and reads the Color twin before it.
@@ -1518,19 +1518,7 @@ inline bool RunBridge(ID3D11DeviceContext* context,
       const int64_t started_ns = SteadyNowNs();
       if (pre) {
         PreSrSwap swap;
-        swapped = ProcessInlinePreSR(slot.list, handle, &view, swap, &touched);
-        if (swapped) {
-          // NR's result into the Color twin, which the game's DLSS reads.
-          Transition(slot.list, set->color12, nr_twin_state,
-                     D3D12_RESOURCE_STATE_COPY_DEST);
-          Transition(slot.list, swap.result, kPreSrReadable,
-                     D3D12_RESOURCE_STATE_COPY_SOURCE);
-          CopyMip0(slot.list, set->color12, swap.result);
-          Transition(slot.list, swap.result, D3D12_RESOURCE_STATE_COPY_SOURCE,
-                     kPreSrReadable);
-          Transition(slot.list, set->color12, D3D12_RESOURCE_STATE_COPY_DEST,
-                     nr_twin_state);
-        }
+        swapped = ProcessInlinePreSR(slot.list, handle, &view, swap, &touched, set->color12);
       } else {
         // At the present the back buffer's twin rests where a DLSS output's
         // does, not in PRESENT.
@@ -1540,7 +1528,8 @@ inline bool RunBridge(ID3D11DeviceContext* context,
                       present != nullptr ? &at_present : nullptr);
       }
       RecordInjectionCpu(started_ns);
-      Transition(slot.list, nr_twin, nr_twin_state, D3D12_RESOURCE_STATE_COMMON);
+      // A successful pre-SR copy already returned the shared color to COMMON.
+      if (!swapped) Transition(slot.list, nr_twin, nr_twin_state, D3D12_RESOURCE_STATE_COMMON);
       Transition(slot.list, set->motion12,
                  D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                  D3D12_RESOURCE_STATE_COMMON);

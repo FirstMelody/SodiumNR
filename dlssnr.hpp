@@ -10366,10 +10366,6 @@ inline constexpr D3D12_RESOURCE_STATES kPreSrReadable =
 // RestorePreSrColor immediately after real() returns.
 struct PreSrSwap {
   ID3D12Resource* color = nullptr;
-  // NR's result, the stand-in `color` was swapped for (kPreSrReadable).  The
-  // D3D11 bridge copies it into its color twin: a D3D11 block cannot be
-  // pointed at a D3D12 resource.
-  ID3D12Resource* result = nullptr;
 };
 
 inline void RestorePreSrColor(
@@ -10406,7 +10402,9 @@ inline bool ProcessInlinePreSR(
     // wrapper's restore envelope must apply even on failure exits after
     // recording started - the bool return alone conflates "injected" with
     // "declined before recording").
-    bool* commands_recorded = nullptr) {
+    bool* commands_recorded = nullptr,
+    // Only the D3D11 bridge owns its input copy and may overwrite it.
+    ID3D12Resource* shared_color = nullptr) {
   const stages::Scope stage_scope(stages::Point::Render);
   if (stages::Count() == 0) return false;
   if (!enabled.load() || !nr_before_upscale.load() || command_list == nullptr
@@ -10417,6 +10415,7 @@ inline bool ProcessInlinePreSR(
   InjectedCommandScope injected_command_scope;
   auto* color = GetD3D12Resource(game_parameters, NVSDK_NGX_Parameter_Color);
   auto* motion = GetD3D12Resource(game_parameters, NVSDK_NGX_Parameter_MotionVectors);
+  if (shared_color && shared_color != color) return false;
   if (color != nullptr) CountMotionPresence(motion != nullptr);
   if (!IsDlssEvaluation(game_parameters)) return false;
 
@@ -10709,7 +10708,7 @@ inline bool ProcessInlinePreSR(
               hdr_mode,
               requested_stack,
               look_chain.wanted,
-              true)
+              shared_color == nullptr)
       : nullptr;
   if (!workset) {
     if (!codec_ok) {
@@ -11379,7 +11378,18 @@ inline bool ProcessInlinePreSR(
   D3D12_RESOURCE_STATES* final_state = nullptr;
   ID3D12Resource* work_final = nullptr;
   D3D12_RESOURCE_STATES* work_final_state = nullptr;
-  if (res.hdr_mode != 0) {
+  // Linear FP16 without pedestal correction has already reached its final
+  // encoding in the resolve UAV. Preserve conversions and trace captures.
+  if (shared_color && res.hdr_mode != 0 && v6_encoding == 1u
+      && color_desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT
+      && !FramePedestalRemoval(res) && !norm_trace_enabled.load(std::memory_order_relaxed)) {
+    final_surface = work_out_surfaces[executed & 1];
+    final_state = work_out_states[executed & 1];
+    if (timers_active) {
+      gpu_timers::Mark(command_list, gpu_timers::kSlotCommitStart);
+      gpu_timers::Mark(command_list, gpu_timers::kSlotCommitEnd);
+    }
+  } else if (res.hdr_mode != 0) {
     // v6 single encode-back (see ProcessInline): pedestal estimate against
     // the untouched work0, then the one bounded, dark-gated removal and
     // transfer into the destination encoding, landing in `decoded` - the
@@ -11484,21 +11494,21 @@ inline bool ProcessInlinePreSR(
       D3D12_RESOURCE_STATE_COPY_SOURCE);
   *final_state = D3D12_RESOURCE_STATE_COPY_SOURCE;
 
-  // Copy the NR result into the persistent stand-in and hand that to
-  // the game's evaluate.  The stand-in lives in SRV-readable state while NGX
-  // sees it and is moved back to COPY_DEST at the start of the next frame.
-  Transition(
-      command_list,
-      res.pre_sr_color,
-      res.pre_sr_color_state,
-      D3D12_RESOURCE_STATE_COPY_DEST);
-  CopyMip0(command_list, res.pre_sr_color, final_surface);
-  Transition(
-      command_list,
-      res.pre_sr_color,
-      D3D12_RESOURCE_STATE_COPY_DEST,
-      kPreSrReadable);
-  res.pre_sr_color_state = kPreSrReadable;
+  // D3D11 redirects the game's Color to its shared twin after the return
+  // fence. The native D3D12 path still needs its own readable stand-in.
+  if (shared_color) {
+    Transition(command_list, shared_color, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+               D3D12_RESOURCE_STATE_COPY_DEST);
+    CopyMip0(command_list, shared_color, final_surface);
+    Transition(command_list, shared_color, D3D12_RESOURCE_STATE_COPY_DEST,
+               D3D12_RESOURCE_STATE_COMMON);
+  } else {
+    Transition(command_list, res.pre_sr_color, res.pre_sr_color_state,
+               D3D12_RESOURCE_STATE_COPY_DEST);
+    CopyMip0(command_list, res.pre_sr_color, final_surface);
+    Transition(command_list, res.pre_sr_color, D3D12_RESOURCE_STATE_COPY_DEST, kPreSrReadable);
+    res.pre_sr_color_state = kPreSrReadable;
+  }
   if (timers_active) {
     gpu_timers::Mark(command_list, gpu_timers::kSlotCopyBackEnd);
   }
@@ -11531,16 +11541,14 @@ inline bool ProcessInlinePreSR(
       D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
   res.nr_output_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
 
-  // Point the game's NGX Color at the NR stand-in for the duration of
-  // the real evaluate below; RestorePreSrColor puts the game's pointer back.
-  swap.color = color;
-  swap.result = res.pre_sr_color;
-  NVSDK_NGX_Parameter_SetVoidPointer(
-      const_cast<NVSDK_NGX_Parameter*>(game_parameters),
-      NVSDK_NGX_Parameter_Color,
-      res.pre_sr_color);
   RecordOutputPass(color, handle);
-  RecordOutputPass(res.pre_sr_color, handle);
+  if (!shared_color) {
+    swap.color = color;
+    NVSDK_NGX_Parameter_SetVoidPointer(
+        const_cast<NVSDK_NGX_Parameter*>(game_parameters),
+        NVSDK_NGX_Parameter_Color, res.pre_sr_color);
+    RecordOutputPass(res.pre_sr_color, handle);
+  }
   if (!model_evaluated) {
     ++bypassed_evaluations;
     CountNrDecline(NrDeclineReason::kSlotWarmupMaturation);

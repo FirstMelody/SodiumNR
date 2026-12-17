@@ -1463,7 +1463,11 @@ inline constexpr float kPresentWhiteNits = 0.f;
 // while one is loaded and tone maps, else the display's Windows SDR white
 // level (Settings > Display > HDR > SDR content brightness); 1 = the Windows
 // level only, as through v8.5.0-rc7.
+#ifdef SODIUM_STANDALONE
+inline constexpr uint32_t kPresentWhiteSource = 2;  // Game white, then paper white
+#else
 inline constexpr uint32_t kPresentWhiteSource = 0;
+#endif
 // A presented frame carries the game's UI, so the model's UI correction is
 // on at the Present hook point unless the player turns it off.
 inline constexpr bool kPresentUiCorrection = true;
@@ -1515,6 +1519,13 @@ inline constexpr uint32_t kStackPasses = 1;
 inline constexpr bool kChainedHistory = true;
 inline constexpr uint32_t kPreset = 0;
 inline constexpr uint32_t kStyle = 0;
+// Only the first pass inherits the Sodium profile. Independent later passes
+// keep the runtime's own style unless the user explicitly overrides them.
+#ifdef SODIUM_STANDALONE
+inline constexpr uint32_t kFirstStyle = 1;
+#else
+inline constexpr uint32_t kFirstStyle = kStyle;
+#endif
 inline constexpr float kIntensity = 1.f;
 inline constexpr float kLocalTone = 1.f;
 inline constexpr float kLocalStructure = 1.f;
@@ -1559,7 +1570,11 @@ inline constexpr float kProxyAnchorNits = 4.f;
 // was tuned against.  1 = the 203-nit reference semantics.  Pre-v6 configs
 // stored 2.5375 (paper-white), whose effective anchor was ~515 nits; the
 // v5 config migration keeps the stored number's meaning, not its value.
+#ifdef SODIUM_STANDALONE
+inline constexpr float kPqCalibration = 2.5375f;  // Match the migrated Generic PQ profile, not linear FP16
+#else
 inline constexpr float kPqCalibration = 1.f;
+#endif
 // Source-interpretation overrides (advanced).  0 = infer from the resource
 // format (float -> linear HDR, R10G10B10A2 -> PQ, otherwise SDR).
 // NRSourceEncoding 1/2/3 force SDR (display-referred sRGB-encoded values in
@@ -1612,14 +1627,18 @@ inline constexpr float kStyleHighlightGuard = 0.f;
 // The commit's dark-pedestal removal on Display-codec frames
 // (FramePedestalRemoval).  0 = Auto: skipped where the units are relative;
 // 1 = Always: the removal on every HDR frame, the behavior through rc7.
-// 2 = Smooth Auto: the Auto policy with a continuous dark-gate taper.
+// 2 = Smooth Auto: the Auto policy with a continuous dark-gate taper. 3 = Off.
 inline constexpr uint32_t kDisplayPedestal = 0;
 // The SDR black-level restore (RunBlackLevelRestore, legacy_apply), ini-only
 // NRSdrBlackRestore.  0 = Auto: only blocks whose brightest untouched pixel
 // is near-black give back NR's lift (the v6 commit's dark gate, rc11);
 // 1 = Every block: the restore on every block, the behavior through rc10.
 // 2 = Smooth: the Auto dark range with a continuous taper at its cutoff.
+#ifdef SODIUM_STANDALONE
+inline constexpr uint32_t kSdrBlackRestore = 3;  // Off: keep the neural result in SDR shadows
+#else
 inline constexpr uint32_t kSdrBlackRestore = 0;
+#endif
 // Neural-floor chroma guard on the divisor-family resolve (v6_common
 // UpgradeToneMap, Curve 2; ported from v6.6.0's C6, PLAN_REHAB_V7 section 8
 // item 8).  Where the model's value sits at the floor and the pixel is
@@ -1847,7 +1866,7 @@ inline void RequestHistoryReset(
 inline std::atomic_uint64_t configuration_generation = 1;
 inline std::atomic_uint32_t preset = defaults::kPreset;
 inline std::atomic<float> intensity = defaults::kIntensity;
-inline std::atomic_uint32_t style = defaults::kStyle;
+inline std::atomic_uint32_t style = defaults::kFirstStyle;
 inline std::atomic<float> local_tone_strength = defaults::kLocalTone;
 inline std::atomic<float> local_structure_strength = defaults::kLocalStructure;
 inline std::atomic<float> skin_structure_strength = defaults::kSkinStructure;
@@ -6919,8 +6938,9 @@ inline bool FrameDisplayCodec(const Resources& resources) {
 // frame.
 template <typename Resources>
 inline bool FramePedestalRemoval(const Resources& resources) {
-  if (!FrameDisplayCodec(resources)) return true;
-  if (display_pedestal.load(std::memory_order_relaxed) == 1u) return true;
+  const auto policy = display_pedestal.load(std::memory_order_relaxed);
+  if (policy == 3u) return false;
+  if (!FrameDisplayCodec(resources) || policy == 1u) return true;
   return resources.units.absolute && resources.units.unit_nits > 0.f;
 }
 
@@ -7763,8 +7783,15 @@ inline void RunBlackLevelRestore(
     float pass_color,
     // The look shaped this pass (LookRoute::shaped): measure NR's own lift
     // from the unshaped model output instead of the shaped write surface.
-    bool measure_unshaped) {
+    bool measure_unshaped, bool at_present = false) {
   if (codec_mode.load() == 0 || resources.hdr_mode != 0) return;
+  // Present has its own opt-in block correction. For render/upscaled Off,
+  // skip both the block reduction and the restore dispatch.
+  uint32_t sdr_restore_mode = sdr_black_restore.load(std::memory_order_relaxed);
+  if (sdr_restore_mode == 3u) {
+    if (!at_present) return;
+    sdr_restore_mode = 1u;
+  }
   if (codec_pipeline.block_mean_reduce == nullptr
       || codec_pipeline.black_restore_apply == nullptr
       || resources.block_mean == nullptr) {
@@ -7837,7 +7864,6 @@ inline void RunBlackLevelRestore(
   // commit's relative dark gate.  Every block (rc10): 2, above any UNORM
   // luminance, so no block is gated. Padding.y selects Smooth (2), which
   // tapers the Auto restore between half the threshold and the threshold.
-  const uint32_t sdr_restore_mode = sdr_black_restore.load(std::memory_order_relaxed);
   const float sdr_restore_constants[] = {
       sdr_restore_mode == 1u ? 2.f : 0.061f, static_cast<float>(sdr_restore_mode)};
   command_list->SetComputeRoot32BitConstants(2, 2, sdr_restore_constants, 16);
@@ -9983,7 +10009,7 @@ inline bool ProcessInline(
         frame_diffuse_white,
         pass_transfer,
         pass_color,
-        route.shaped);
+        route.shaped, present != nullptr);
     if (timers_active) {
       gpu_timers::Mark(command_list, gpu_timers::PassResolveEnd(pass));
     }
@@ -19143,7 +19169,7 @@ inline constexpr Setting kSetIntensity{
 inline constexpr Setting kSetPreset{
     "NRPreset", &preset, defaults::kPreset, SettingEffect::kRecreate};
 inline constexpr Setting kSetStyle{
-    "NRStyle", &style, defaults::kStyle, SettingEffect::kHistory};
+    "NRStyle", &style, defaults::kFirstStyle, SettingEffect::kHistory};
 inline constexpr Setting kSetLocalTone{
     "NRLocalTone", &local_tone_strength, defaults::kLocalTone, SettingEffect::kHistory};
 inline constexpr Setting kSetLocalStructure{
@@ -20637,7 +20663,7 @@ inline void DrawSectionHdrDetails(const ui::PanelText& text) {
                 " diffuse white); PQ sources use Diffuse White and PQ"
                 " Calibration instead.",
                 ui::text::kSceneWhiteTip));
-  constexpr const char* kDisplayPedestals[] = {"Auto (recommended)", "Always", "Smooth Auto"};
+  constexpr const char* kDisplayPedestals[] = {"Auto (recommended)", "Always", "Smooth Auto", "Off"};
   ChoiceSetting(
       text, kSetDisplayPedestal, "Dark pedestal removal", kDisplayPedestals,
       "Float-HDR games: whether the dark lift the model adds in near-black"
@@ -22256,7 +22282,7 @@ inline void LoadConfiguration() {
   uint32_t saved_codec_mode = defaults::kCodecMode;
   float saved_anchor = defaults::kProxyAnchorNits;
   uint32_t saved_preset = defaults::kPreset;
-  uint32_t saved_style = defaults::kStyle;
+  uint32_t saved_style = defaults::kFirstStyle;
   float saved_intensity = defaults::kIntensity;
   float saved_local_tone = defaults::kLocalTone;
   float saved_local_structure = defaults::kLocalStructure;
@@ -22959,7 +22985,7 @@ inline void LoadConfiguration() {
       saved_present_white, defaults::kPresentWhiteNits, 0.f, 10000.f,
       "NRPresentWhiteNits");
   present_white_source = SanitizeEnumKey(
-      saved_present_white_source, defaults::kPresentWhiteSource, 0u, 1u,
+      saved_present_white_source, defaults::kPresentWhiteSource, 0u, 2u,
       "NRPresentWhiteSource");
   present_ui_correction = saved_present_ui_correction;
   present_frames = SanitizeEnumKey(
@@ -22984,7 +23010,7 @@ inline void LoadConfiguration() {
   proxy_anchor_nits = SanitizeFloatKey(
       saved_anchor, defaults::kProxyAnchorNits, 0.5f, 32.f, "NRProxyAnchor");
   preset = SanitizeEnumKey(saved_preset, defaults::kPreset, 0u, 3u, "NRPreset");
-  style = SanitizeEnumKey(saved_style, defaults::kStyle, 0u, 2u, "NRStyle");
+  style = SanitizeEnumKey(saved_style, defaults::kFirstStyle, 0u, 2u, "NRStyle");
   intensity = SanitizeFloatKey(
       saved_intensity, defaults::kIntensity, 0.f, 2.f, "NRIntensity");
   local_tone_strength = SanitizeFloatKey(
@@ -23041,9 +23067,9 @@ inline void LoadConfiguration() {
       saved_style_guard, defaults::kStyleHighlightGuard, 0.f, 2.f,
       "NRStyleHighlightGuard");
   display_pedestal = SanitizeEnumKey(
-      saved_display_pedestal, defaults::kDisplayPedestal, 0u, 2u, "NRDisplayPedestal");
+      saved_display_pedestal, defaults::kDisplayPedestal, 0u, 3u, "NRDisplayPedestal");
   sdr_black_restore = SanitizeEnumKey(
-      saved_sdr_black_restore, defaults::kSdrBlackRestore, 0u, 2u, "NRSdrBlackRestore");
+      saved_sdr_black_restore, defaults::kSdrBlackRestore, 0u, 3u, "NRSdrBlackRestore");
   nr_output_rect = SanitizeEnumKey(
       saved_output_rect, defaults::kOutputRect, 0u, 2u, "NROutputRect");
   dedupe_mode = SanitizeEnumKey(

@@ -391,7 +391,7 @@ inline std::atomic<int64_t> present_sdr_white_polled_ns{0};
 // InstallHooks: an uninstalled mod leaves its ini section behind), with its
 // tone mapper on (ToneMapType 0 is the game's own) and the value in
 // 48-10000; any signal absent, the Windows level stays the source.
-// NRPresentWhiteSource=1 keeps the Windows level; NRPresentWhiteNits > 0
+// NRPresentWhiteSource=1 keeps the Windows level, 2 skips it. NRPresentWhiteNits > 0
 // outranks both.
 inline std::atomic<float> present_mod_white{0.f};
 inline std::atomic_bool renodx_mod_loaded{false};
@@ -1168,6 +1168,7 @@ inline void CapturePresentGuides11(
 // display runs in HDR: with HDR off Windows reports 1000 (80 nits) whatever
 // the player chose, which says nothing about where an HDR game put its
 // white, so the fallback (NRDiffuseWhiteNits) decides instead.
+inline float QueryDisplaySdrWhite(const wchar_t* device_name);
 inline float QueryPresentSdrWhite(reshade::api::swapchain* swapchain) {
   auto* const native = reinterpret_cast<IDXGISwapChain*>(swapchain->get_native());
   IDXGIOutput* output = nullptr;
@@ -1184,6 +1185,10 @@ inline float QueryPresentSdrWhite(reshade::api::swapchain* swapchain) {
   if (!described || output_desc.ColorSpace != DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) {
     return 0.f;
   }
+  return QueryDisplaySdrWhite(output_desc.DeviceName);
+}
+
+inline float QueryDisplaySdrWhite(const wchar_t* device_name) {
   std::vector<DISPLAYCONFIG_PATH_INFO> paths;
   std::vector<DISPLAYCONFIG_MODE_INFO> modes;
   LONG result = ERROR_INSUFFICIENT_BUFFER;
@@ -1207,9 +1212,16 @@ inline float QueryPresentSdrWhite(reshade::api::swapchain* swapchain) {
     source.header.adapterId = paths[i].sourceInfo.adapterId;
     source.header.id = paths[i].sourceInfo.id;
     if (DisplayConfigGetDeviceInfo(&source.header) != ERROR_SUCCESS
-        || wcscmp(source.viewGdiDeviceName, output_desc.DeviceName) != 0) {
+        || wcscmp(source.viewGdiDeviceName, device_name) != 0) {
       continue;
     }
+    DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO color{};
+    color.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO;
+    color.header.size = sizeof(color);
+    color.header.adapterId = paths[i].targetInfo.adapterId;
+    color.header.id = paths[i].targetInfo.id;
+    if (DisplayConfigGetDeviceInfo(&color.header) != ERROR_SUCCESS || !color.advancedColorEnabled)
+      return 0.f;
     DISPLAYCONFIG_SDR_WHITE_LEVEL white{};
     white.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL;
     white.header.size = sizeof(white);
@@ -2515,18 +2527,19 @@ inline void RunPresentPath(
     }
     return;
   }
-  const float mod_white =
-      present_white_source.load() == 0u ? present_mod_white.load(std::memory_order_relaxed) : 0.f;
+  const auto source = present_white_source.load();
+  const float mod_white = source == 1u ? 0.f : present_mod_white.load(std::memory_order_relaxed);
+  const float windows_white = source == 2u ? 0.f : present_sdr_white.load();
   const char* const white_source = present_white_nits.load() > 0.f ? "NRPresentWhiteNits"
                                    : mod_white > 0.f
                                        ? "the RenoDX mod's Game Brightness ([renodx-preset1]"
                                          " ToneMapGameNits)"
-                                   : present_sdr_white.load() > 0.f
+                                   : windows_white > 0.f
                                        ? "the Windows SDR content brightness"
                                        : "NRDiffuseWhiteNits (no Windows SDR level was read)";
   const float white = present_white_nits.load() > 0.f ? present_white_nits.load()
                       : mod_white > 0.f                ? mod_white
-                      : present_sdr_white.load() > 0.f ? present_sdr_white.load()
+                      : windows_white > 0.f ? windows_white
                                                         : diffuse_white_nits.load();
   if (target.hdr_mode != 0) {
     // Both latches move on every HDR present; a line per change of either.

@@ -48,15 +48,22 @@ int wmain(int argc,wchar_t** argv){
  assert(Probe());
  struct Row {char key[48];float value,stock,low,high;unsigned kind;};
  LOAD(SettingsV1,int,Row*,unsigned,unsigned);
- Row rows[102]{};
- assert(SettingsV1(nullptr,0,0)==102 && SettingsV1(rows,102,0)==102);
+ constexpr unsigned count=107;
+ Row rows[count]{};
+ assert(SettingsV1(nullptr,0,0)==count && SettingsV1(rows,count,0)==count);
+ assert(!strcmp(rows[2].key,"NRStyle") && rows[2].stock==1 && rows[2].value==(i==0?1:i==1?0:2));
+ assert(!strcmp(rows[45].key,"NRPass2Style") && rows[45].stock==0);
+ assert(!strcmp(rows[102].key,"NRSdrBlackRestore") && rows[102].stock==3 && rows[102].value==(i?2:3));
+ assert(!strcmp(rows[103].key,"NRDisplayPedestal") && rows[103].value==(i?3:0));
+ assert(!strcmp(rows[104].key,"NRPQCalibration") && rows[104].stock==2.5375f && rows[104].value==(i?1.f:2.5375f));
+ assert(!strcmp(rows[31].key,"NRTransferMode") && rows[31].value==(i?1:0));
  assert(!strcmp(rows[0].key,"NRIntensity"));
  if(i)assert(rows[0].value==.625f && rows[39].value==3 && rows[71].value==(argc==2?1.2f:.5f));
  const float before=rows[0].value;
  rows[0].value=.25f;
  rows[38].value=2;
- assert(!SettingsV1(rows,102,1) && !SettingsV1(rows,38,1));
- assert(SettingsV1(rows,102,0)==102 && rows[0].value==before);
+ assert(!SettingsV1(rows,count,1) && !SettingsV1(rows,38,1));
+ assert(SettingsV1(rows,count,0)==count && rows[0].value==before);
  for(auto& row:rows){
    assert(row.low<=row.stock && row.stock<=row.high);
    row.value=row.stock;
@@ -68,8 +75,18 @@ int wmain(int argc,wchar_t** argv){
  rows[71].value=argc==2?1.2f:.5f;
  rows[10].value=1;
  rows[11].value=1.25f;
- assert(SettingsV1(rows,102,1)==102 && Frame());
- assert(SettingsV1(rows,102,0)==102 && rows[0].value==.625f &&
+ rows[2].value=i==0?0:2;
+ rows[31].value=1;
+ rows[102].value=4;
+ assert(!SettingsV1(rows,count,1));
+ rows[102].value=2;
+ rows[103].value=3;
+ rows[104].value=1;
+ assert(SettingsV1(rows,count,1)==count);
+ // A legacy writer must preserve even pending HDR/SDR changes.
+ assert(SettingsV1(rows,102,0)==102 && SettingsV1(rows,102,1)==102 && Frame());
+ assert(SettingsV1(rows,count,0)==count && rows[0].value==.625f &&
+        rows[102].value==2 && rows[103].value==3 && rows[104].value==1 &&
         rows[10].value==1 && rows[11].value==1.25f && rows[39].value==3 && rows[41].value==.75f && rows[71].value==(argc==2?1.2f:.5f));
  unsigned handle=10;
  renodx::addons::dlss5::bridge::OwnedParameters p;

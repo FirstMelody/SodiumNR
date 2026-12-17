@@ -1,4 +1,5 @@
 #define DEBUG_LEVEL_0
+#define SODIUM_STANDALONE 1
 #include <windows.h>
 #include <filesystem>
 #include <fstream>
@@ -154,7 +155,10 @@ API int SodiumNR_Start(ID3D11DeviceContext* ctx,const wchar_t* folder,const wcha
   get(nullptr,nullptr,"NRPasses",stack);
   passes=std::clamp(stack,1u,4u);
   profile["NRPasses"]=std::to_string(passes.load());
+  // Generic v10 stores one transfer mode. Older stage-based profiles may
+  // have an explicit scene override. The UI edits the active game path.
   nr::LoadConfiguration();
+  if(!profile.contains("NRSceneTransferMode"))nr::scene_transfer_mode=nr::transfer_mode.load();
   nr::stack_passes=passes.load();
   nr::d3d11_present_seen=true;
   nr::DecideDx11Route();
@@ -187,6 +191,8 @@ API unsigned SodiumNR_BackgroundDelay(unsigned studio,unsigned fg) {
 namespace host {
 struct Range { const nr::Setting& setting; float low=0, high=1; };
 using namespace renodx::addons::dlss5::internal;
+constexpr nr::Setting sceneTransfer{"NRTransferMode",&scene_transfer_mode,defaults::kSceneTransferMode,nr::SettingEffect::kNone};
+constexpr nr::Setting sdrRestore{"NRSdrBlackRestore",&sdr_black_restore,defaults::kSdrBlackRestore,nr::SettingEffect::kNone};
 constexpr nr::Setting passSetting{"NRPasses",&passes,1u,nr::SettingEffect::kHistory};
 constexpr nr::Setting modelSettings[]={
  {"NRModelStyleSensitivity",&model[0],1.f,nr::SettingEffect::kNone},
@@ -231,7 +237,7 @@ constexpr Range controls[]={
  {kSetLookDetailRadius,.25f,4},{kSetLookHalo},{kSetLookHaloBrightSide},
  {kSetLookMaxBrighten,0,4},{kSetLookMaxDarken,0,4},{kSetLookMaxColour,0,2},
  {kSetLookStabilize,0,2},{kSetLookStabilizeMs,10,250},{kSetLookStabilizeDetail},
- {kSetLookUpsample,0,3},{kSetTransferMode},{kSetTransferStrength},{kSetColorStrength},
+ {kSetLookUpsample,0,3},{sceneTransfer},{kSetTransferStrength},{kSetColorStrength},
  {kSetChromaClamp,.25f,2},{kSetStyleHighlightGuard,0,2},{kSetNeuralFloorGuard},
  {kSetCostMeter},{kSetGpuTimers},
  {passSetting,1,4},{kSetChainedHistory},
@@ -275,6 +281,9 @@ constexpr Range controls[]={
  {modelSettings[28],-2,2},
  {modelSettings[29],-2,2},
  {modelSettings[30],-2,2},
+ // Append to preserve the v1 prefix for older hosts.
+ {sdrRestore,0,3},{kSetDisplayPedestal,0,3},{kSetPqCalibration,.005f,16.f},
+ {kSetDiffuseWhite,80,1000},{kSetPaperWhiteScale,.005f,16.f},
 
 };
 struct Row { char key[48]; float value,stock,low,high; unsigned kind; };
@@ -289,6 +298,8 @@ void apply_controls(){
     auto& s=controls[i].setting;
     if(s.Get()==staged[i])continue;
     s.Store(staged[i]);
+    if(&s==&sceneTransfer && !profile.contains("NRSceneTransferMode"))
+      nr::transfer_mode.store(nr::scene_transfer_mode.load());
     effect=std::max(effect,s.effect);
   }
   nr::stack_passes=passes.load();
@@ -300,10 +311,11 @@ void apply_controls(){
 // Versioned fixed-width snapshot. Validate the entire batch before queuing it.
 API int SodiumNR_SettingsV1(host::Row* rows,unsigned count,unsigned write) try {
   std::lock_guard guard(host::lifecycle);
-  constexpr unsigned n=std::size(host::controls);
+  constexpr unsigned total=std::size(host::controls);
   if(!host::active)return 0;
-  if(!rows)return write?0:n;
-  if(count!=n)return 0;
+  if(!rows)return write?0:total;
+  if(count!=total && count!=102)return 0;
+  const unsigned n=count;
   for(unsigned i=0;i<n;++i){
     auto& r=rows[i];
     auto& c=host::controls[i];
@@ -322,9 +334,12 @@ API int SodiumNR_SettingsV1(host::Row* rows,unsigned count,unsigned write) try {
     for(unsigned i=0;i<n;++i){
       auto& s=host::controls[i].setting;
       float v=rows[i].value;
-      updated[s.key]=s.f?std::to_string(v):std::to_string(int(v));
+      const char* key=&s==&host::sceneTransfer && updated.contains("NRSceneTransferMode")
+          ? "NRSceneTransferMode" : s.key;
+      updated[key]=s.f?std::to_string(v):std::to_string(int(v));
     }
     host::profile.swap(updated);
+    if(!host::pending)for(unsigned i=n;i<total;++i)host::staged[i]=host::controls[i].setting.Get();
     for(unsigned i=0;i<n;++i)host::staged[i]=rows[i].value;
     host::pending=true;
   }
@@ -438,6 +453,25 @@ struct Surface {
   Guides game,fg;
 };
 namespace host {
+// Standalone has no RenoDX game mod. A manual value wins. In Game mode
+// fall back to paper white. Only Auto/Windows need the OS white level.
+float present_white(bool offline) {
+  using namespace nr;
+  if(float manual=present_white_nits.load();manual>0)return manual;
+  if(offline || present_white_source.load()==2u)return diffuse_white_nits.load();
+  const auto now=SteadyNowNs();
+  if(now-present_sdr_white_polled_ns.load()>=1000000000LL){
+    present_sdr_white_polled_ns=now;
+    HWND window=GetForegroundWindow();
+    DWORD pid=0;
+    MONITORINFOEXW display{};
+    display.cbSize=sizeof(display);
+    present_sdr_white=window && GetWindowThreadProcessId(window,&pid) && pid==GetCurrentProcessId()
+        && GetMonitorInfoW(MonitorFromWindow(window,MONITOR_DEFAULTTONEAREST),&display)
+        ? QueryDisplaySdrWhite(display.szDevice) : 0.f;
+  }
+  return present_sdr_white.load()>0 ? present_sdr_white.load() : diffuse_white_nits.load();
+}
 bool present(const Surface& f,bool offline) {
   using namespace nr;
   if(!active || !f.color || !enabled.load() || f.size!=sizeof(f) ||
@@ -475,7 +509,7 @@ bool present(const Surface& f,bool offline) {
              d.Format!=DXGI_FORMAT_B8G8R8A8_UNORM)) return false;
   if(target.hdr_mode && codec_mode!=1 && codec_mode!=3)
     target.divisor=renodx::dlss5::codec::PresentDivisor(target.units,
-      present_white_nits>0?present_white_nits.load():diffuse_white_nits.load(),
+      present_white(offline),
       paper_white_scale.load(),pq_calibration.load());
   if(!offline && nonblocking && bridge_device_live && bridge.fence_done12 &&
      bridge.fence_done12->GetCompletedValue()<bridge_submitted_value.load()) return false;

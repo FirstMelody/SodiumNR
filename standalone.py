@@ -20,7 +20,7 @@ for p in Path(".").glob("*.hpp"):
   sub("    ToggleNrFromHotkey(toggle_key, false);", """    sodium::Status status{};
     if (sodium::read(&status,sizeof(status))) {
       status.desired.enabled ^= 1;
-      sodium::submit(&status.desired,sizeof(status.desired));
+      host::submitLocked(status.desired);
     }""")
   sub("    HMODULE module = LoadLibraryWSeh(symbols.nr_path.c_str(), &load_exception);",
       "    bool exclusive_model = !GetModuleHandleW(symbols.nr_path.c_str());\n    HMODULE module = LoadLibraryWSeh(symbols.nr_path.c_str(), &load_exception);")

@@ -12,7 +12,9 @@
 #include <string>
 #include <cmath>
 #include <cstring>
+namespace sodium { struct Config; }
 namespace host {
+int submitLocked(const sodium::Config& c);
 namespace fs=std::filesystem;
 inline fs::path base,runtime;
 inline std::thread worker;
@@ -104,16 +106,16 @@ unsigned sleep_mode=0, offline_passes=250;
 bool prefer_fg=false, nonblocking=false;
 ULONGLONG next_frame=0;
 HMODULE module;
-bool save() {
+bool save(const decltype(profile)& values) {
   auto temp=base/"SodiumNR.tmp";
   std::ofstream f(temp);
   f<<"[SodiumNR]\n";
-  for(auto& [k,v]:profile) f<<k<<"="<<v<<"\n";
+  for(auto& [k,v]:values) f<<k<<"="<<v<<"\n";
   f.close();
   return f && MoveFileExW(temp.c_str(),(base/"SodiumNR.ini").c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH);
 }
 #include "model_resource.h"
-void configure(sodium::Config c) {
+void configure(decltype(profile)& profile,sodium::Config c) {
   profile["NeuralUplift"]=std::to_string(c.enabled);
   profile["NRHookPoint"]=std::to_string(c.before);
   profile["NRFollowInputRes"]=std::to_string(c.follow);
@@ -123,13 +125,38 @@ void configure(sodium::Config c) {
   profile["NRUpscaledPasses"]=c.before?"0":n;
   profile["NRPresentPasses"]=c.before==2?n:"0";
 }
+// Under lifecycle, not the driver-facing sodium::gate. A game process may
+// exit without ever calling Stop. Persist accepted intent before the first
+// evaluation, including when disabling NR leaves no more evaluations.
+bool persist(decltype(profile)& updated,sodium::Config c) {
+  configure(updated,c);
+  if(updated==profile)return true;
+  if(!save(updated)){
+    log(1,"SodiumNR.ini write failed; keeping previous settings");
+    return false;
+  }
+  profile.swap(updated);
+  return true;
+}
+int submitLocked(const sodium::Config& c) {
+  if(!active || !sodium::valid(c))return 0;
+  auto updated=profile;
+  if(!persist(updated,c))return 0;
+  return sodium::submit(&c,sizeof(c));
+}
+int submitConfig(const sodium::Config* c,unsigned size) try {
+  if(!c || size!=sizeof(*c))return 0;
+  std::lock_guard guard(lifecycle);
+  return submitLocked(*c);
+} catch(...) {return 0;}
+const sodium::Api control{sizeof(sodium::Api),1,sodium::read,submitConfig};
 }
 #define API extern "C" __declspec(dllexport)
 BOOL WINAPI DllMain(HMODULE m,DWORD why,LPVOID) {
   if(why==DLL_PROCESS_ATTACH) host::module=m;
   return TRUE;
 }
-API const sodium::Api* SodiumNR_GetApi(unsigned version) {return version==1?&sodium::api:nullptr;}
+API const sodium::Api* SodiumNR_GetApi(unsigned version) {return version==1?&host::control:nullptr;}
 API void SodiumNR_SetBudgetWidth(unsigned width) {
   nr::nr_budget_width.store(width ? std::clamp(width, 320u, 16384u) : 0u, std::memory_order_relaxed);
 }
@@ -190,12 +217,12 @@ API int SodiumNR_Start(ID3D11DeviceContext* ctx,const wchar_t* folder,const wcha
   else if(st::Snapshot().Count(st::Point::Present))c.before=2;
   nr::hook_point=c.before;
   c.scale=std::clamp(c.scale,sodium::minScale,1.f);
-  configure(c);
+  configure(profile,c);
   st::configuration=passes.load()*(c.before==2?64u:c.before?1u:8u);
   nr::nr_resolution_scale=c.scale;
   sodium::start(c);
 
-  if(!save()){ sodium::stop(); return 0; }
+  if(!save(profile)){ sodium::stop(); return 0; }
   ss::internal::shutdown_requested=false;
   ss::internal::worker_started=false;
   ctx->AddRef(); context=ctx; active=true;
@@ -411,7 +438,8 @@ API int SodiumNR_SettingsV1(host::Row* rows,unsigned count,unsigned write) try {
           ? "NRSceneTransferMode" : s.key;
       updated[key]=s.f?std::to_string(v):std::to_string(int(v));
     }
-    host::profile.swap(updated);
+    sodium::Status status{};
+    if(!sodium::read(&status,sizeof(status)) || !host::persist(updated,status.desired))return 0;
     if(!host::pending)for(unsigned i=n;i<total;++i)host::staged[i]=host::controls[i].setting.Get();
     for(unsigned i=0;i<n;++i)host::staged[i]=rows[i].value;
     host::pending=true;
@@ -487,11 +515,8 @@ API int SodiumNR_Stop() try {
   if(host::owner)host::restore_model(host::owner);
   ss::SignalShutdown();
   if(host::worker.joinable()) host::worker.join();
-  sodium::Status status{}; sodium::read(&status,sizeof(status));
-  host::configure(status.desired);
-  bool ok=host::save();
   host::context->Release(); host::context=nullptr;
-  return ok;
+  return 1;
 } catch(...) {return 0;}
 
 

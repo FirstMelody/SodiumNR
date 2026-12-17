@@ -69,9 +69,12 @@ inline int read(Status* out,U size) {
   *out=state;
   return 1;
 }
+inline bool valid(Config c) {
+  return c.enabled<=1 && c.before<=maxOrder && c.follow<=1 &&
+         c.scale>=minScale && c.scale<=1.f;
+}
 inline int queue(Config c) { // gate held
-  if (!state.running || c.enabled>1 || c.before>maxOrder || c.follow>1 ||
-      !(c.scale>=minScale && c.scale<=1.f)) return 0;
+  if (!state.running || !valid(c)) return 0;
   if (c!=state.desired) { state.desired=c; ++state.requested; pending=true; }
   return 1;
 }

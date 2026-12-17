@@ -181,6 +181,29 @@ int wmain(int argc,wchar_t** argv){
       assert(BeginEvaluation() && Evaluate(c.Get(),&handle,&p,cb,&n)==1);
       c->Flush();Sleep(25);
    }
+   LOAD(TrimDisabled,int);
+   LOAD(MemoryV1,int,uint64_t*,unsigned);
+   uint64_t stats[8]{};
+   assert(!MemoryV1(stats,7) && !TrimDisabled());
+   for(int pass=0;pass<3;pass++){
+     assert(MemoryV1(stats,8) && stats[0] && stats[1]);
+     cfg.enabled=0;
+     assert(api->submit(&cfg,16));
+     // No further NGX calls after changing the game's SR route.
+     int trimmed=0;
+     for(int i=0;i<100 && !trimmed;i++){trimmed=TrimDisabled();Sleep(10);}
+     assert(trimmed==1 && TrimDisabled()==1 && MemoryV1(stats,8));
+     for(auto value:stats)assert(!value);
+     cfg.enabled=1;
+     assert(api->submit(&cfg,16) && !TrimDisabled());
+     sodium::Status s{};api->read(&s,sizeof(s));auto previous=s.delivered;
+     for(int i=0;i<30 && s.delivered==previous;i++){
+       assert(BeginEvaluation() && Evaluate(c.Get(),&handle,&p,cb,&n)==1);
+       c->Flush();Sleep(20);api->read(&s,sizeof(s));
+     }
+     assert(s.delivered>previous);
+   }
+   puts("PASS disabled trim, idle resource accounting and real inference restart");
    assert(Releasing(&handle));assert(Stop());assert(FreeLibrary(m));
    std::ifstream capture(log,std::ios::binary);
    capture.seekg(offset);

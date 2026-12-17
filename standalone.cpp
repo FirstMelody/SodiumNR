@@ -504,6 +504,42 @@ API NVSDK_NGX_Result SodiumNR_Evaluate(ID3D11DeviceContext* ctx,const NVSDK_NGX_
   }
   catch(...) {return once();}
 }
+// Reporting only. Counts exclude driver caches and the vendor's model heap.
+API int SodiumNR_MemoryV1(uint64_t* values,unsigned count) try {
+  if(!values || count!=8) return 0;
+  std::unique_lock guard(host::lifecycle,std::try_to_lock);
+  if(!guard || !host::active) return 0;
+  renodx::addons::dlss5::RuntimeTryLock lock(nr::runtime_mutex);
+  if(!lock.owns_lock()) return 0;
+  uint64_t live=0,retired=0;
+  for(auto& [_,resources]:nr::worksets)live+=resources.allocated_bytes;
+  for(auto& entry:nr::retired_final_resources)retired+=entry.resources.allocated_bytes;
+  values[0]=nr::worksets.size();values[1]=live;
+  values[2]=nr::retired_final_resources.size();values[3]=retired;
+  values[4]=nr::active_features.load();values[5]=nr::retired_nr_features.size();
+  values[6]=nr::bridge_sets.size();values[7]=nr::bridge_retired.size();
+  return 1;
+} catch(...) {return 0;}
+
+// Called only at the game Present boundary. Never start a wait, destroy
+// the host or change the user's persisted release policy to reclaim VRAM.
+API int SodiumNR_TrimDisabled() try {
+  std::unique_lock guard(host::lifecycle,std::try_to_lock);
+  if(!guard || !host::active) return 0;
+  sodium::Status s{};
+  if(!sodium::read(&s,sizeof(s)) || s.desired.enabled) return 0;
+  // Switching back to a different upscaler can stop all NGX evaluations.
+  // Commit a pending Off at this frame boundary even in that case.
+  if(sodium::pending.load()) {
+    ++nr::presents_observed;
+    auto frame=nr::EnterSodiumFrame();
+  }
+  if(nr::enabled.load() || sodium::pending.load()) return 0;
+  if(nr::workset_free_policy.load()!=0) return 2;
+  host::freshCapture=0;
+  nr::ServiceDisabledNr(true);
+  return nr::disabled_resources_released.load()?1:0;
+} catch(...) {return 0;}
 API int SodiumNR_Stop() try {
   std::lock_guard guard(host::lifecycle);
   if(!host::context) return 1;

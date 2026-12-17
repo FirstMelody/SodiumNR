@@ -1686,6 +1686,12 @@ inline sodium::Frame EnterSodiumFrame() {
     nr_follow_input_res = c.follow != 0;
     nr_resolution_scale = c.scale;
     enabled = c.enabled != 0;
+#ifdef SODIUM_STANDALONE
+    if (c.enabled) {
+      disabled_resources_released = false;
+      ngx_serial::retirement_armed = false;
+    }
+#endif
     ++configuration_generation;
     RequestHistoryReset(HistoryResetSource::kRecreate);
     return true;

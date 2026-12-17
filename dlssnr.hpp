@@ -18709,12 +18709,12 @@ inline void OnDestroyEffectRuntime(reshade::api::effect_runtime* runtime) {
 // bridge. A forced serial epoch keeps new game calls protected at Upscaled
 // and Render while cleanup retries; OnPresent's normal Present-only arming
 // cannot lower it. Every wait precedes runtime_mutex, and GPU proof is polled.
-inline void ServiceDisabledNr() {
+inline void ServiceDisabledNr(bool trim = false) {
   if (!ngx_serial::retirement_armed.load(std::memory_order_acquire)
       && (enabled.load(std::memory_order_acquire)
               ? !disabled_resources_released.load(std::memory_order_relaxed)
               : disabled_resources_released.load(std::memory_order_relaxed)
-                    || disable_release_mode.load(std::memory_order_relaxed) == 0u
+                    || (!trim && disable_release_mode.load(std::memory_order_relaxed) == 0u)
                     || workset_free_policy.load(std::memory_order_relaxed) != 0u)) {
     return;
   }
@@ -18731,7 +18731,7 @@ inline void ServiceDisabledNr() {
     ngx_serial::retirement_armed.store(false, std::memory_order_release);
     return;
   }
-  if (disable_release_mode.load(std::memory_order_relaxed) == 0u
+  if ((!trim && disable_release_mode.load(std::memory_order_relaxed) == 0u)
       || workset_free_policy.load(std::memory_order_relaxed) != 0u) {
     ngx_serial::retirement_armed.store(false, std::memory_order_release);
     return;
@@ -18742,7 +18742,7 @@ inline void ServiceDisabledNr() {
   if (worksets.empty() && retired_final_resources.empty()
       && active_features.load(std::memory_order_relaxed) == 0u
       && retired_nr_features.empty() && present_ring.device == nullptr
-      && present_streams.empty()) {
+      && present_streams.empty() && (!trim || !bridge_device_live.load())) {
     disabled_resources_released.store(true, std::memory_order_relaxed);
     ngx_serial::retirement_armed.store(false, std::memory_order_release);
     return;
@@ -18756,9 +18756,10 @@ inline void ServiceDisabledNr() {
   // ring reusable. A failed bridge queue never licenses an off-time release.
   if (bridge_device_live.load(std::memory_order_acquire)) {
     if (bridge_state.load(std::memory_order_acquire) != BridgeState::kUp
-        || bridge.fence_done12 == nullptr
-        || bridge.fence_done12->GetCompletedValue()
-               < bridge_submitted_value.load(std::memory_order_acquire)) {
+        || bridge.fence_done12 == nullptr) return;
+    const auto completed = bridge.fence_done12->GetCompletedValue();
+    if (completed == UINT64_MAX
+        || completed < bridge_submitted_value.load(std::memory_order_acquire)) {
       return;
     }
     for (BridgeSlot& slot : bridge.ring) {
@@ -18781,12 +18782,19 @@ inline void ServiceDisabledNr() {
   ReleaseFeatureStates();
   ReleaseAllWorksets();
   FlushRetiredResources();
+  if (trim && bridge_device_live.load()) {
+    // The bridge's private lists have been reset and the shared surfaces
+    // have no outstanding DX12 users. Keep the device and ring for reuse.
+    for (auto& [_, set] : bridge_sets) RetireBridgeSet(std::move(set));
+    bridge_sets.clear();
+    DrainBridgeRetired(bridge_submitted_value.load());
+  }
   ReleaseCodecPipeline();
   disabled_resources_released.store(true, std::memory_order_relaxed);
   Log(reshade::log::level::info,
       "NR off: Direct3D 12 NR features and working surfaces released after"
       " completed, closed recording proof; runtime and hooks kept for"
-      " re-enable (NRDisableRelease=1)");
+      " re-enable");
   ngx_serial::retirement_armed.store(false, std::memory_order_release);
 }
 

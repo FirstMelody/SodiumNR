@@ -1,0 +1,26 @@
+#include <winver.h>
+
+// The bridge and the NVIDIA model have independent release versions.
+1 VERSIONINFO
+FILEVERSION 0,17,1,0
+PRODUCTVERSION 0,17,1,0
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_DLL
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "SodiumNR standalone DX11 bridge"
+            VALUE "FileVersion", "0.17.1.0"
+            VALUE "InternalName", "SodiumNR"
+            VALUE "OriginalFilename", "SodiumNR.dll"
+            VALUE "ProductName", "SodiumNR"
+            VALUE "ProductVersion", "0.17.1.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

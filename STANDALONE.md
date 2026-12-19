@@ -12,11 +12,11 @@
     .\build.cmd
     .\test.cmd
 
-独立产物是 out/SodiumNR.dll。对应的 C# 文件为 SodiumNRHost.cs 和 SodiumNR.cs。最后两步构建旧插件并运行控制和托管回归。standalone.py 将上游头文件生成至 out/core，替换日志、配置、私有队列提交跟踪和截图线程所有权。仍需编译期 ReShade SDK、ImGui 声明和 RenoDX 工具头。运行时不需要 ReShade、ImGui 或其配置文件。专有模型和运行库均不包含在仓库内。
+独立产物是 out/SodiumNR.dll。桥接库单独使用 standalone.rc 中的文件版本，更新前同步调整版本号。发布到 FirstMelody/SodiumNR 时使用对应的 vX.Y.Z 正式标签和 SodiumNR.dll 附件。对应的 C# 文件为 SodiumNRHost.cs 和 SodiumNR.cs。最后两步构建旧插件并运行控制和托管回归。standalone.py 将上游头文件生成至 out/core，替换日志、配置、私有队列提交跟踪和截图线程所有权。仍需编译期 ReShade SDK、ImGui 声明和 RenoDX 工具头。运行时不需要 ReShade、ImGui 或其配置文件。专有模型和运行库均不包含在仓库内。
 
 ## 宿主约定
 
-所有导出使用 SodiumNR_ 前缀、Windows x64 ABI。C# 适配器使用绝对路径加载，单实例。先在渲染线程调用 Start(immediateContext, profileDirectory, optionalSourceIni)。目录必须是单独可写的绝对路径。首次启动可从明确指定的 UTF-8 INI 的 [RenoDX.DLSS5] 读取，后续使用该目录的 SodiumNR.ini 中的 [SodiumNR]。仅导入可信配置，NRRuntimePath 会决定加载哪个 DLL。相对路径以独立目录为基准。配置按行解析 key=value，启动和正常停止时以临时文件替换自有 INI，日志写入 SodiumNR.log。同一执行位置支持 1 至 4 遍推理。v10 未识别键仅透传。没有后台监视配置文件。
+所有导出使用 SodiumNR_ 前缀、Windows x64 ABI。C# 适配器使用绝对路径加载，单实例。先在渲染线程调用 Start(immediateContext, profileDirectory, optionalSourceIni)。目录必须是单独可写的绝对路径。首次启动可从明确指定的 UTF-8 INI 的 [RenoDX.DLSS5] 读取，后续使用该目录的 SodiumNR.ini 中的 [SodiumNR]。仅导入可信配置，NRRuntimePath 会决定加载哪个 DLL。相对路径以独立目录为基准。配置按行解析 key=value，启动和每次成功提交设置时以临时文件替换自有 INI。写入失败时保留原设置并返回失败。退出时不再依赖 Stop 保存设置，日志写入 SodiumNR.log。同一执行位置支持 1 至 4 遍推理。v10 未识别键仅透传。没有后台监视配置文件。
 
 - Probe 可在首次评估前调用一次，分配私有 D3D12 桥、共享 FP16 纹理和围栏，验证互操作。它不加载模型。正式使用可跳过此探针。
 - 每个渲染帧开始调用 Frame 一次，或在游戏 DLSS 路径调用 BeginEvaluation 代替 Frame。后者返回 0 时直接执行一次原始评估，返回 1 时经过 Evaluate。两者均驱动回收、计时和热键。NGX D3D11 创建 DLSS 成功后将同一 handle、feature、参数指针传给 Created。销毁前调用 Releasing。仅传入有效的 NGX C++ 参数对象。
